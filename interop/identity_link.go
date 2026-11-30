@@ -358,6 +358,9 @@ type SameEntityIdentityLinkCredentialSubject struct {
 	AssuranceLevel           string                      `wire:"assuranceLevel"`
 	ValidUntil               string                      `wire:"validUntil"`
 	RevocationReference      *string                     `wire:"revocationReference,opt"`
+	// FreshAuthEvidence is the passkey confirmation the link was approved
+	// with, so that a host that sees only the credential can ask for it too.
+	FreshAuthEvidence *IdentityLinkFreshAuthEvidence `wire:"freshAuthEvidence,opt"`
 }
 
 type IdentityLinkRecord struct {
@@ -374,6 +377,17 @@ type IdentityLinkRecord struct {
 	LastUsedAt               *string                     `wire:"lastUsedAt,opt"`
 	RevokedAt                *string                     `wire:"revokedAt,opt"`
 	RevocationReference      *string                     `wire:"revocationReference,opt"`
+	// ValidUntil is set on a link admitted from a portable credential: the credential's own end.
+	ValidUntil *string `wire:"validUntil,opt"`
+}
+
+// IsCurrent is Swift isCurrent(at:): false once validUntil has passed, or cannot be read.
+func (r *IdentityLinkRecord) IsCurrent(now time.Time) bool {
+	if r.ValidUntil == nil {
+		return true
+	}
+	expiry, ok := ParseISO8601(*r.ValidUntil)
+	return ok && !expiry.Before(now)
 }
 
 // IdentityLinkCompletionEnvelope is what identityLinks.completeEnrollment takes.
@@ -409,7 +423,14 @@ type IdentityLinkApprovalEnvelope struct {
 	FreshAuthPerformedAt     *string                        `wire:"freshAuthPerformedAt,opt"`
 	FreshAuthEvidence        *IdentityLinkFreshAuthEvidence `wire:"freshAuthEvidence,opt"`
 	RevocationReference      *string                        `wire:"revocationReference,opt"`
+	// CredentialValidUntil is how long the credential may be shown to other
+	// hosts. Unset, it lives as long as the approval (five minutes by default).
+	CredentialValidUntil *string `wire:"credentialValidUntil,opt"`
 }
+
+// MaxPortableCredentialLifetime is the longest a portable link credential may
+// live before the key has to fetch a new one from a host that knows it.
+const MaxPortableCredentialLifetime = 30 * 24 * time.Hour
 
 // IdentityLinkApprovalPackage is what the approver hands back.
 type IdentityLinkApprovalPackage struct {
@@ -607,6 +628,10 @@ func validateCredential(e *IdentityLinkCompletionEnvelope, hash []byte, now time
 		!sameStrings(subject.ApprovedScopes, approval.ApprovedScopes) {
 		return nil, fail("invalidCredentialSubject", "approval linkage")
 	}
+	// The credential may carry the passkey confirmation, never another one than the approval's.
+	if subject.FreshAuthEvidence != nil && !sameEvidence(subject.FreshAuthEvidence, approval.FreshAuthEvidence) {
+		return nil, fail("invalidCredentialSubject", "fresh auth evidence")
+	}
 	if err := ensureNotExpired(subject.ValidUntil, now); err != nil {
 		return nil, err
 	}
@@ -688,6 +713,14 @@ func ApproveEnrollment(envelope *IdentityLinkApprovalEnvelope, issuer IdentityPu
 		}
 		expiry = parsed
 	}
+	credentialExpiry := expiry
+	if envelope.CredentialValidUntil != nil {
+		requested, ok := ParseISO8601(*envelope.CredentialValidUntil)
+		if !ok || !requested.After(now) || requested.After(now.Add(MaxPortableCredentialLifetime)) {
+			return nil, fail("invalidExpiry", *envelope.CredentialValidUntil)
+		}
+		credentialExpiry = requested
+	}
 	performed := envelope.FreshAuthPerformedAt
 	if performed != nil {
 		if _, ok := ParseISO8601(*performed); !ok {
@@ -747,8 +780,8 @@ func ApproveEnrollment(envelope *IdentityLinkApprovalEnvelope, issuer IdentityPu
 		ID: holderDID, LinkType: "same_entity", EntityBinding: approval.EntityBinding, LinkedIdentity: request.NewIdentity,
 		ApprovedDomains: approval.ApprovedDomains, ApprovedIdentityContexts: approval.ApprovedIdentityContexts,
 		ApprovedScopes: approval.ApprovedScopes, EnrollmentRequestHash: hash,
-		AssuranceSource: source, AssuranceLevel: level, ValidUntil: ISO8601(expiry),
-		RevocationReference: envelope.RevocationReference,
+		AssuranceSource: source, AssuranceLevel: level, ValidUntil: ISO8601(credentialExpiry),
+		RevocationReference: envelope.RevocationReference, FreshAuthEvidence: approval.FreshAuthEvidence,
 	}
 	subjectWire, err := ToWire(&subject)
 	if err != nil {
@@ -865,4 +898,14 @@ func VerifyGenesis(seal *EntityGenesisSeal, record *IdentityLinkRecord) error {
 		return fail("sealProofInvalid")
 	}
 	return nil
+}
+
+// sameEvidence compares two passkey confirmations by what they say on the wire.
+func sameEvidence(a, b *IdentityLinkFreshAuthEvidence) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	left, errA := EncodedJSON(a)
+	right, errB := EncodedJSON(b)
+	return errA == nil && errB == nil && bytes.Equal(left, right)
 }

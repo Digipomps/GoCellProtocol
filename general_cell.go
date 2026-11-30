@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Digipomps/GoCellProtocol/interop"
 )
 
 type CellUsageScope string
@@ -75,6 +77,13 @@ type GeneralCell struct {
 	revokedBefore     map[string]time.Time
 	conditionTarget   Meddle
 	closed            bool
+	// linkRegistry says which keys are the same entity as an owner on this
+	// host. Every cell asks the same registry; only an EntityAnchorCell writes to it.
+	linkRegistry *IdentityLinkRegistry
+	linkClock    func() time.Time
+	// cellSpecificAccess is a cell's own exception from «all access by owner
+	// proof or agreement». Nil for every cell but the entity anchor.
+	cellSpecificAccess func(permission, keypath string, requester *Identity) bool
 }
 
 const (
@@ -587,11 +596,139 @@ func (c *GeneralCell) ContractAllows(ctx context.Context, permission, keypath st
 		for _, grant := range contract.Grants {
 			covered = covered || grant.CoversExactly(requested)
 		}
-		if covered && c.conditionsHold(ctx, contract.Conditions, requester) {
+		if covered && c.contractHolds(ctx, contract, requester) {
 			return true
 		}
 	}
 	return false
+}
+
+// contractHolds: the contract's conditions hold for requester, and when the
+// contract was given to another key of the requester's entity, the two still
+// are one entity after the conditions were evaluated.
+func (c *GeneralCell) contractHolds(ctx context.Context, contract Contract, requester *Identity) bool {
+	viaEntity := !identitiesReferenceSameSigningKey(contract.Subject, requester)
+	if viaEntity && !c.sameEntityAs(ctx, requester, contract.Subject) {
+		return false
+	}
+	if !c.conditionsHold(ctx, contract.Conditions, requester) {
+		return false
+	}
+	// The link may have been revoked while the conditions were evaluated.
+	return !viaEntity || c.sameEntityAs(ctx, requester, contract.Subject)
+}
+
+// ---- Linked keys ------------------------------------------------------------------
+// purpose://candidate.entitetsutvidelse.any-scaffold: the decisions below are
+// the ones Swift GeneralCell makes, for every cell and every scaffold.
+
+func (c *GeneralCell) linkContext() (*IdentityLinkRegistry, string, time.Time) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.linkContextLocked()
+}
+
+func (c *GeneralCell) linkContextLocked() (*IdentityLinkRegistry, string, time.Time) {
+	registry, domain, now := c.linkRegistry, c.identityDomain, time.Now()
+	if registry == nil {
+		registry = SharedLinkRegistry
+	}
+	if domain == "" {
+		domain = DefaultLinkDomain
+	}
+	if c.linkClock != nil {
+		now = c.linkClock()
+	}
+	return registry, domain, now
+}
+
+// SetLinkRegistry gives the cell another registry than the shared one: another host, in a test.
+func (c *GeneralCell) SetLinkRegistry(registry *IdentityLinkRegistry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.linkRegistry = registry
+}
+
+// SetLinkClock sets the clock links and status lists are judged by.
+func (c *GeneralCell) SetLinkClock(clock func() time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.linkClock = clock
+}
+
+// linkedAsOwner is true when requester is a whole key of the entity with this
+// cell's owner key, and has proven the key the link names. A record in the
+// registry alone never proves key control.
+func (c *GeneralCell) linkedAsOwner(ctx context.Context, owner, requester *Identity, resource, operation string) bool {
+	if owner == nil || requester == nil {
+		return false
+	}
+	// The entity is the one with this cell's owner key, not anyone under the same UUID.
+	ownerKey, ok := DescriptorFor(owner)
+	if !ok {
+		return false
+	}
+	registry, domain, now := c.linkContext()
+	record, ok := registry.SameEntityLink(&ownerKey, requester.UUID, signingKeyOf(requester), domain, now)
+	if !ok {
+		return false
+	}
+	trusted := identityFromDescriptor(record.LinkedIdentity)
+	if trusted == nil || !identityProvesSigningKeyControl(ctx, trusted, requester, c.IdentityDomain(), resource, operation, "GoCellProtocol.GeneralCell") {
+		return false
+	}
+	// Still there after the proof.
+	registry, domain, now = c.linkContext()
+	current, ok := registry.SameEntityLink(&ownerKey, requester.UUID, signingKeyOf(requester), domain, now)
+	return ok && current.LinkID == record.LinkID
+}
+
+// entityMatch: are requester and subject two whole keys of one entity here? Asks the registry only.
+func (c *GeneralCell) entityMatchLocked(requester, subject *Identity) (SameEntityMatch, bool) {
+	if requester == nil || subject == nil {
+		return SameEntityMatch{}, false
+	}
+	registry, domain, now := c.linkContextLocked()
+	return registry.SameEntityMatch(requester.UUID, signingKeyOf(requester), subject.UUID, signingKeyOf(subject), domain, now)
+}
+
+// sameEntityAs: an agreement is given to an entity, so every whole key of
+// that entity may use it. The requester is held to the key the registry
+// names: the same reference a contract's own subject is held to, and a
+// signature whenever the requester can sign. A link that is not whole
+// inherits nothing.
+func (c *GeneralCell) sameEntityAs(ctx context.Context, requester, subject *Identity) bool {
+	c.mu.RLock()
+	match, ok := c.entityMatchLocked(requester, subject)
+	domain, cellUUID := c.identityDomain, c.uuid
+	c.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	trusted := identityFromDescriptor(match.RequesterKey)
+	if trusted == nil || !identitiesReferenceSameSigningKey(trusted, requester) {
+		return false
+	}
+	if requester.Vault() != nil {
+		return identityProvesSigningKeyControl(ctx, trusted, requester, domain, "cell:///"+cellUUID+"/agreement", "read", "GoCellProtocol.GeneralCell")
+	}
+	return true
+}
+
+// linkRefusal says why a linked key was refused, when the reason is this host's status list.
+func (c *GeneralCell) linkRefusal(requester *Identity) string {
+	if requester == nil {
+		return ""
+	}
+	registry, domain, now := c.linkContext()
+	record, standing, ok := registry.BlockedAdmittedLink(requester.UUID, signingKeyOf(requester), domain, now)
+	if !ok {
+		return ""
+	}
+	if standing == interop.StandingNotOnList {
+		return "linked_identity_not_on_status_list: the requester's link (" + record.LinkID + ") is not on the entity's current status list"
+	}
+	return "linked_identity_status_list_stale: this host holds no status list for the entity that is at most ten minutes old, so the requester's link (" + record.LinkID + ") cannot be used"
 }
 
 // HoldsContract is true when requester has any current contract whose conditions hold.
@@ -600,7 +737,7 @@ func (c *GeneralCell) HoldsContract(ctx context.Context, requester *Identity) bo
 		return false
 	}
 	for _, contract := range c.currentContracts(requester) {
-		if c.conditionsHold(ctx, contract.Conditions, requester) {
+		if c.contractHolds(ctx, contract, requester) {
 			return true
 		}
 	}
@@ -613,8 +750,11 @@ func (c *GeneralCell) currentContracts(requester *Identity) []Contract {
 	now := time.Now()
 	var out []Contract
 	for _, contract := range c.contracts {
+		// The contract's own subject, or another whole key of the same entity.
 		if !identitiesReferenceSameSigningKey(contract.Subject, requester) {
-			continue
+			if _, ok := c.entityMatchLocked(requester, contract.Subject); !ok {
+				continue
+			}
 		}
 		if cutoff, ok := c.revokedBefore[contract.Subject.UUID]; ok && !contract.IssuedAt.After(cutoff) {
 			continue
@@ -799,8 +939,20 @@ func (c *GeneralCell) ValidateAccess(ctx context.Context, operation, keypath str
 		}
 		return fmt.Errorf("access denied: owner signing-key proof failed")
 	}
+	if c.linkedAsOwner(ctx, owner, requester, "cell:///"+cellUUID+"/"+keypath, operation) {
+		return nil
+	}
+	c.mu.RLock()
+	specific := c.cellSpecificAccess
+	c.mu.RUnlock()
+	if specific != nil && specific(swiftPermission(operation), keypath, requester) {
+		return nil
+	}
 	if c.ContractAllows(ctx, swiftPermission(operation), keypath, requester) {
 		return nil
+	}
+	if refusal := c.linkRefusal(requester); refusal != "" {
+		return fmt.Errorf("access denied: %s", refusal)
 	}
 	return fmt.Errorf("access denied: no contract for %s grants %s on %s", identityLabel(requester), swiftPermission(operation), keypath)
 }

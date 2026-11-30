@@ -26,6 +26,7 @@ import (
 	"bytes"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -169,6 +170,7 @@ func VerifyLinkAdmission(credential *VCClaim, presentation *VCPresentation, issu
 		return nil, fail("link_presentation_invalid")
 	}
 
+	validUntilText := subject.ValidUntil
 	return &AdmissionResult{
 		Record: IdentityLinkRecord{
 			LinkID:                   AdmittedLinkID(credential.ID),
@@ -182,6 +184,7 @@ func VerifyLinkAdmission(credential *VCClaim, presentation *VCPresentation, issu
 			Status:                   "active",
 			LinkedAt:                 ISO8601(policy.Now),
 			RevocationReference:      subject.RevocationReference,
+			ValidUntil:               &validUntilText,
 		},
 		CredentialID:   credential.ID,
 		PresentationID: presentation.ID,
@@ -328,4 +331,135 @@ func StandingReasonCode(standing string) string {
 		return "linked_identity_not_on_status_list"
 	}
 	return ""
+}
+
+// Held is the newest list this book holds for the entity, if any.
+func (b *LinkStatusBook) Held(ownerUUID string) (*EntityLinkStatusEnvelope, bool) {
+	held, ok := b.held[ownerUUID]
+	if !ok {
+		return nil, false
+	}
+	envelope := held.envelope
+	return &envelope, true
+}
+
+// DesignateStatusAuthority is EntityLinkStatus.designate: the owner key points out who signs the lists.
+func DesignateStatusAuthority(authority IdentityPublicKeyDescriptor, ownerUUID string, ownerSign func([]byte) ([]byte, error), now time.Time) (*EntityLinkStatusAuthority, error) {
+	designation := &EntityLinkStatusAuthority{
+		Version: 1, Purpose: "designate_link_status_authority", OwnerUUID: ownerUUID, Authority: authority, DesignatedAt: ISO8601(now),
+	}
+	payload, err := SignedBytes(designation)
+	if err != nil {
+		return nil, fail("link_status_signing_failed")
+	}
+	signature, err := ownerSign(payload)
+	if err != nil || len(signature) == 0 {
+		return nil, fail("link_status_signing_failed")
+	}
+	designation.Signature = signature
+	return designation, nil
+}
+
+// IssueStatusList is EntityLinkStatus.issue: the credentials the entity stands by now, sorted.
+func IssueStatusList(validCredentialIDs []string, ownerUUID, authorityUUID string, authoritySign func([]byte) ([]byte, error), now time.Time) (*EntityLinkStatusList, error) {
+	valid := append([]string{}, validCredentialIDs...)
+	sort.Strings(valid)
+	list := &EntityLinkStatusList{
+		Version: 1, Purpose: "link_status_list", OwnerUUID: ownerUUID, IssuedAt: ISO8601(now), ValidCredentialIDs: valid, AuthorityUUID: authorityUUID,
+	}
+	payload, err := SignedBytes(list)
+	if err != nil {
+		return nil, fail("link_status_signing_failed")
+	}
+	signature, err := authoritySign(payload)
+	if err != nil || len(signature) == 0 {
+		return nil, fail("link_status_signing_failed")
+	}
+	list.Signature = signature
+	return list, nil
+}
+
+// ---- What a key sends to a host that has not seen it before --------------------
+
+const (
+	ChallengeLifetime             = 300 * time.Second
+	ChallengeCapacity             = 256
+	ChallengeCapacityPerRequester = 4
+)
+
+type EntityLinkAdmissionChallenge struct {
+	ChallengeID string `wire:"challengeID"`
+	Challenge   []byte `wire:"challenge"`
+	// Domain is what the presentation must be bound to: this host, as it names itself.
+	Domain    string `wire:"domain"`
+	ExpiresAt string `wire:"expiresAt"`
+}
+
+type EntityLinkAdmissionEnvelope struct {
+	ChallengeID    string                      `wire:"challengeID"`
+	Credential     VCClaim                     `wire:"credential"`
+	Presentation   VCPresentation              `wire:"presentation"`
+	IssuerIdentity IdentityPublicKeyDescriptor `wire:"issuerIdentity"`
+	// Status is the entity's current status list, carried by the key itself.
+	Status *EntityLinkStatusEnvelope `wire:"status,opt"`
+}
+
+type pendingChallenge struct {
+	challenge []byte
+	domain    string
+	expiresAt time.Time
+	requester string
+}
+
+// LinkAdmissionChallenges is EntityLinkAdmissionChallenges: each challenge is
+// used once, lives five minutes, and the number waiting is bounded, in all
+// and for each key that asks. Any key may ask, so one key must not be able to
+// take all of them.
+type LinkAdmissionChallenges struct {
+	mu          sync.Mutex
+	pending     map[string]pendingChallenge
+	randomBytes func([]byte) error
+	newID       func() string
+}
+
+func NewLinkAdmissionChallenges(randomBytes func([]byte) error, newID func() string) *LinkAdmissionChallenges {
+	return &LinkAdmissionChallenges{pending: map[string]pendingChallenge{}, randomBytes: randomBytes, newID: newID}
+}
+
+func (c *LinkAdmissionChallenges) Issue(domain, requester string, now time.Time) (*EntityLinkAdmissionChallenge, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	waiting := 0
+	for id, entry := range c.pending {
+		if !entry.expiresAt.After(now) {
+			delete(c.pending, id)
+			continue
+		}
+		if entry.requester == requester {
+			waiting++
+		}
+	}
+	if len(c.pending) >= ChallengeCapacity || waiting >= ChallengeCapacityPerRequester {
+		return nil, fail("link_admission_too_many_pending_challenges")
+	}
+	challenge := make([]byte, 32)
+	if err := c.randomBytes(challenge); err != nil {
+		return nil, err
+	}
+	id := c.newID()
+	expiresAt := now.Add(ChallengeLifetime)
+	c.pending[id] = pendingChallenge{challenge: challenge, domain: domain, expiresAt: expiresAt, requester: requester}
+	return &EntityLinkAdmissionChallenge{ChallengeID: id, Challenge: challenge, Domain: domain, ExpiresAt: ISO8601(expiresAt)}, nil
+}
+
+// Consume removes the challenge whether or not the proof that follows holds.
+func (c *LinkAdmissionChallenges) Consume(challengeID string, now time.Time) (challenge []byte, domain string, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, found := c.pending[challengeID]
+	delete(c.pending, challengeID)
+	if !found || !entry.expiresAt.After(now) {
+		return nil, "", false
+	}
+	return entry.challenge, entry.domain, true
 }
