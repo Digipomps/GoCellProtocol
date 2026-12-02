@@ -112,7 +112,10 @@ func validateRecords(t *testing.T, id string, records ...GroupLedgerRecord) {
 
 func b64s(data []byte) string { return base64Std(data) }
 
-func groupCaseOutcome(t *testing.T, c fixtureCase, encoded []byte, tableDigest func() string) groupCaseResult {
+// groupCaseOutcome recomputes one case. interopAnchor is the anchor of the
+// interop definition (group.definition-validate.valid), the anchor Swift
+// names the group.names.* cases for.
+func groupCaseOutcome(t *testing.T, c fixtureCase, encoded []byte, tableDigest func() string, interopAnchor func() GroupAnchor) groupCaseResult {
 	t.Helper()
 	var r groupCaseResult
 	r.related = map[string]string{}
@@ -176,6 +179,15 @@ func groupCaseOutcome(t *testing.T, c fixtureCase, encoded []byte, tableDigest f
 				r.canonical = must(CanonicalJSON(map[string]any{"group": names.Group, "vault": names.Vault}, FoundationOrder))
 				r.related["groupEndpoint"] = names.GroupEndpoint()
 				r.related["vaultEndpoint"] = names.VaultEndpoint()
+				// Swift names these cases for the interop definition's anchor. The
+				// derived case must be exactly GroupNames(derivedFrom:) of it, and
+				// a chosen name is not.
+				anchor := interopAnchor()
+				r.related["anchorID"] = anchor.ID
+				derived := DerivedGroupNames(anchor)
+				if isDerived := c.ID == "group.names.derived"; (names == derived) != isDerived {
+					t.Errorf("%s: names %+v, derived from %s %+v; derived case = %v", c.ID, names, anchor.ID, derived, isDerived)
+				}
 			}
 		}
 		if c.Type == "GroupNamesRefused" {
@@ -287,6 +299,17 @@ func TestGroupFixturesEveryCaseMatchesSwift(t *testing.T) {
 		}
 		return digest
 	}
+	var anchor *GroupAnchor
+	interopAnchor := func() GroupAnchor {
+		if anchor == nil {
+			definition, err := DecodeGroupDefinition(b64(t, f.cases["group.definition-validate.valid"].EncodedBase64))
+			if err != nil {
+				t.Fatalf("the interop definition does not decode: %v", err)
+			}
+			anchor = &definition.Anchor
+		}
+		return *anchor
+	}
 	passed := map[string]int{}
 	total := map[string]int{}
 	seenTypes := map[string]bool{}
@@ -307,7 +330,7 @@ func TestGroupFixturesEveryCaseMatchesSwift(t *testing.T) {
 			t.Fatalf("%s: unknown group case type %q", id, c.Type)
 		}
 		encoded := b64(t, c.EncodedBase64)
-		r := groupCaseOutcome(t, c, encoded, tableDigest)
+		r := groupCaseOutcome(t, c, encoded, tableDigest, interopAnchor)
 		want := b64(t, c.CanonicalBase64)
 		check(bytes.Equal(r.canonical, want), "canonical bytes differ\n got %s\nwant %s", r.canonical, want)
 		if hexWant, ok := f.raw[id]["canonicalSHA256Hex"].(string); ok {
@@ -332,7 +355,7 @@ func TestGroupFixturesEveryCaseMatchesSwift(t *testing.T) {
 		for key, value := range c.Related {
 			if got, ok := r.related[key]; ok {
 				check(got == value, "related %s %q, Swift says %q", key, got, value)
-			} else if key != "anchorID" {
+			} else {
 				check(false, "related %s is not derived by Go", key)
 			}
 		}
