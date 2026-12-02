@@ -44,11 +44,29 @@ type fixtureManifest struct {
 		SeedHex    string          `json:"seedHex"`
 		Descriptor json.RawMessage `json:"descriptor"`
 	} `json:"parties"`
-	Cases []struct {
-		ID   string `json:"id"`
-		File string `json:"file"`
-		Flow string `json:"flow"`
-	} `json:"cases"`
+	Cases []fixtureEntry `json:"cases"`
+}
+
+type fixtureEntry struct {
+	ID   string `json:"id"`
+	File string `json:"file"`
+	Flow string `json:"flow"`
+	Type string `json:"type"`
+}
+
+// loadMembershipManifest reads testdata/membership/manifest.json: the
+// membership cases and the party (carol) they need, in the manifest format.
+func loadMembershipManifest(t *testing.T) fixtureManifest {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "membership", "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest fixtureManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	return manifest
 }
 
 func loadFixtures(t *testing.T) (fixtureManifest, map[string]fixtureCase) {
@@ -72,8 +90,9 @@ func loadFixtures(t *testing.T) (fixtureManifest, map[string]fixtureCase) {
 		if err := json.Unmarshal(data, &c); err != nil {
 			t.Fatal(err)
 		}
-		if entry.Flow == "org" {
-			// Organization cases are checked in organization_test.go.
+		if entry.Flow == "org" || entry.Flow == "group" {
+			// Organization cases are checked in organization_test.go, group
+			// cases in group_test.go.
 			continue
 		}
 		if ownTestTypes[c.Type] {

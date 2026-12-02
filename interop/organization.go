@@ -63,8 +63,10 @@ const (
 	AdmittedByModerator        = "moderator"
 	AdmittedByNationalIDNorway = "national-id:NO"
 
-	RolesRuleID           = "roller"
-	GovernanceRuleID      = "styring"
+	// The two rules an ownership agreement builds. Neutral English ids since
+	// decision 4 (CellProtocol 4d2e732): they enter every policy hash.
+	RolesRuleID           = "roles"
+	GovernanceRuleID      = "governance"
 	AgreementEvidenceKind = "ownershipAgreement"
 	GenericRoleCredential = "OrganizationRoleCredential"
 	DefaultMirrorMaxAge   = 600 * time.Second

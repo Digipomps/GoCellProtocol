@@ -8,6 +8,7 @@ package interop
 // table (Go column), against the Swift fixtures.
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -17,6 +18,33 @@ import (
 	"time"
 )
 
+// decisionFourRuleIDs maps the rule ids the membership fixtures were made
+// with (CellProtocol main, before decision 4) to the ids every policy has
+// since CellProtocol 4d2e732. No Swift commit holds both the membership
+// cases and the renamed ids yet, so the Go output is compared with the Swift
+// fixture under this one mapping and nothing else.
+var decisionFourRuleIDs = map[string]string{"roller": RolesRuleID, "styring": GovernanceRuleID}
+
+// renamedPolicy is the Swift fixture policy with only the two rule ids renamed.
+func renamedPolicy(t *testing.T, f orgFixtures, id string) *GovernancePolicy {
+	t.Helper()
+	policy := f.decode(t, id).(*GovernancePolicy)
+	renamed := false
+	for i, rule := range policy.Rules {
+		if next, ok := decisionFourRuleIDs[rule.RuleID]; ok {
+			policy.Rules[i].RuleID = next
+			renamed = true
+		}
+	}
+	if next, ok := decisionFourRuleIDs[policy.AmendmentRuleID]; ok {
+		policy.AmendmentRuleID = next
+	}
+	if !renamed {
+		t.Fatalf("%s carries no pre-decision-4 rule id; refresh this test", id)
+	}
+	return policy
+}
+
 func TestMembershipGoBuildsTheSameAsSwift(t *testing.T) {
 	f := loadOrgFixtures(t)
 	moderated, err := OwnerGroupPolicyWithModerators(geAnchor, 1, nil, []IdentityPublicKeyDescriptor{f.descriptors["alice"]},
@@ -24,21 +52,37 @@ func TestMembershipGoBuildsTheSameAsSwift(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectEncoded(t, "org.policy.moderated", moderated, f)
+	swiftPolicy := renamedPolicy(t, f, "org.policy.moderated")
+	if got, want := mustEncode(t, moderated), mustEncode(t, swiftPolicy); !bytes.Equal(got, want) {
+		t.Errorf("org.policy.moderated: Go output differs from Swift with the rule ids renamed\n got %s\nwant %s", got, want)
+	}
 	hash, _ := moderated.PolicyHash()
+	swiftHash, _ := f.decode(t, "org.policy.moderated").(*GovernancePolicy).PolicyHash()
 	issuedAt, _ := ParseISO8601("2026-10-27T11:59:45Z")
 	for _, c := range []struct{ id, via, serial string }{
 		{"org.membership.moderator", AdmittedByModerator, "0101"},
 		{"org.membership.national-id", AdmittedByNationalIDNorway, "0102"},
 	} {
+		// Built over the pre-decision-4 policy hash, Go gives Swift's bytes.
+		old, err := UnsignedMembershipCredential(geAnchor, "InteropGruppeRoleCredential", f.descriptors["custodian"],
+			f.descriptors["bob"], c.via, "2027-06-30", swiftHash, issuedAt, "0201E000-0000-4000-8000-00000000"+c.serial)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := old.UnsignedBytes()
+		old.Proof.SignatureData, _ = f.signer("custodian")(data)
+		expectEncoded(t, c.id, old, f)
+		// Over the renamed policy: the same credential with the new hash.
 		credential, err := UnsignedMembershipCredential(geAnchor, "InteropGruppeRoleCredential", f.descriptors["custodian"],
 			f.descriptors["bob"], c.via, "2027-06-30", hash, issuedAt, "0201E000-0000-4000-8000-00000000"+c.serial)
 		if err != nil {
 			t.Fatal(err)
 		}
-		data, _ := credential.UnsignedBytes()
+		data, _ = credential.UnsignedBytes()
 		credential.Proof.SignatureData, _ = f.signer("custodian")(data)
-		expectEncoded(t, c.id, credential, f)
+		if !VerifyRoleCredential(credential) {
+			t.Errorf("%s: renamed credential does not verify", c.id)
+		}
 		if got, want := RoleSummary(credential, "Interop-gruppa (test)"), f.cases[c.id].Related["summary"]; got != want {
 			t.Errorf("%s summary %q, want %q", c.id, got, want)
 		}
@@ -46,6 +90,15 @@ func TestMembershipGoBuildsTheSameAsSwift(t *testing.T) {
 			t.Errorf("%s carries a pseudonym", c.id)
 		}
 	}
+}
+
+func mustEncode(t *testing.T, model any) []byte {
+	t.Helper()
+	data, err := EncodedJSON(model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func TestPolicyWithoutModeratorsIsUnchanged(t *testing.T) {
@@ -120,7 +173,7 @@ type membershipMatrix struct {
 
 func TestMembershipAccessMatrixMatchesSharedTable(t *testing.T) {
 	f := loadOrgFixtures(t)
-	raw, err := os.ReadFile(filepath.Join("testdata", "v1", "org.membership.access-matrix.json"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "membership", "org.membership.access-matrix.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +230,7 @@ func TestMembershipAccessMatrixMatchesSharedTable(t *testing.T) {
 }
 
 func TestNationalIDPseudonymMatchesSwift(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "v1", "org.membership.pseudonym-vectors.json"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "membership", "org.membership.pseudonym-vectors.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

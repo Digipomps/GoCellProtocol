@@ -41,20 +41,39 @@ func loadOrgFixtures(t *testing.T) orgFixtures {
 		}
 		out.descriptors[party.Name] = descriptor
 	}
-	for _, entry := range manifest.Cases {
-		if entry.Flow != "org" {
-			continue
+	readCases := func(dir string, entries []fixtureEntry) {
+		for _, entry := range entries {
+			if entry.Flow != "org" {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join("testdata", dir, entry.File))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var c fixtureCase
+			if err := json.Unmarshal(data, &c); err != nil {
+				t.Fatal(err)
+			}
+			out.cases[c.ID] = c
 		}
-		data, err := os.ReadFile(filepath.Join("testdata", "v1", entry.File))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var c fixtureCase
-		if err := json.Unmarshal(data, &c); err != nil {
-			t.Fatal(err)
-		}
-		out.cases[c.ID] = c
 	}
+	readCases("v1", manifest.Cases)
+	if len(out.cases) != 23 {
+		t.Fatalf("want 23 org cases from the pinned upstream, got %d", len(out.cases))
+	}
+	// The membership cases (CellProtocol main, PR #120) are not in the pinned
+	// group-entity commit; they live in testdata/membership with their party.
+	membership := loadMembershipManifest(t)
+	for _, party := range membership.Parties {
+		seed, _ := hex.DecodeString(party.SeedHex)
+		out.keys[party.Name] = ed25519.NewKeyFromSeed(seed)
+		var descriptor IdentityPublicKeyDescriptor
+		if err := Decode(party.Descriptor, &descriptor); err != nil {
+			t.Fatal(err)
+		}
+		out.descriptors[party.Name] = descriptor
+	}
+	readCases("membership", membership.Cases)
 	if len(out.cases) != 30 {
 		t.Fatalf("want 30 org cases, got %d", len(out.cases))
 	}
@@ -303,14 +322,14 @@ func TestGEAgreementTemplates(t *testing.T) {
 		action    string
 		want      string
 	}{
-		{RolesOneGovernanceAll, []string{"alice", "bob"}, []string{"alice"}, ActionRoleIssue, "met:roller:0"},
+		{RolesOneGovernanceAll, []string{"alice", "bob"}, []string{"alice"}, ActionRoleIssue, "met:roles:0"},
 		{RolesOneGovernanceAll, []string{"alice", "bob"}, []string{"alice"}, ActionPolicyAmend, "clauseNotSatisfied"},
 		{AllTwo, []string{"alice", "bob"}, []string{"alice"}, ActionRoleIssue, "clauseNotSatisfied"},
-		{AllTwo, []string{"alice", "bob"}, []string{"alice", "bob"}, ActionPolicyAmend, "met:styring:0"},
-		{OneAlone, []string{"alice", "bob"}, []string{"bob"}, ActionPolicyAmend, "met:styring:0"},
+		{AllTwo, []string{"alice", "bob"}, []string{"alice", "bob"}, ActionPolicyAmend, "met:governance:0"},
+		{OneAlone, []string{"alice", "bob"}, []string{"bob"}, ActionPolicyAmend, "met:governance:0"},
 		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"alice"}, ActionRoleRevoke, "clauseNotSatisfied"},
-		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"bob", "mallory"}, ActionRoleRevoke, "met:roller:0"},
-		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"alice", "mallory"}, ActionPolicyAmend, "met:styring:0"},
+		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"bob", "mallory"}, ActionRoleRevoke, "met:roles:0"},
+		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"alice", "mallory"}, ActionPolicyAmend, "met:governance:0"},
 	}
 	for _, c := range cases {
 		policy := f.policy(t, c.owners, c.agreement, 1, nil)
