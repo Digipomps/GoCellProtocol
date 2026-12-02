@@ -42,7 +42,26 @@ const (
 	ActionPolicyAmend       = "policy.amend"
 	ActionWildcard          = "*"
 
-	RoleOwner = "owner"
+	RoleOwner     = "owner"
+	RoleModerator = "moderator"
+
+	// Admit or revoke a member (role "member") and nothing else, so a
+	// moderator cannot give any other role.
+	// purpose://candidate.medlemsbevis-gruppe.moderator-admits
+	ActionMembershipAdmit  = "membership.admit"
+	ActionMembershipRevoke = "membership.revoke"
+	// MembershipRuleID is present only in a policy that admits members: one
+	// moderator, or owners by the roles quorum.
+	MembershipRuleID = "medlemskap"
+
+	// Only membership credentials (role "member") carry admittedVia, so an
+	// Agreement condition on it can only be met by a member. The credential
+	// never carries the national-ID pseudonym.
+	RoleMember                 = "member"
+	RoleFieldRole              = roleFieldRole
+	RoleFieldAdmittedVia       = "admittedVia"
+	AdmittedByModerator        = "moderator"
+	AdmittedByNationalIDNorway = "national-id:NO"
 
 	RolesRuleID           = "roller"
 	GovernanceRuleID      = "styring"
@@ -61,6 +80,15 @@ const (
 
 // RoleActions are the action classes the roles rule governs.
 var RoleActions = []string{ActionRoleIssue, ActionRoleRevoke, ActionRoleStatusPublish}
+
+// MembershipActions are the action classes the membership rule governs.
+var MembershipActions = []string{ActionMembershipAdmit, ActionMembershipRevoke}
+
+// AdmissionRoutes maps an admittedVia value to what the owner or moderator is shown.
+var AdmissionRoutes = map[string]string{
+	AdmittedByModerator:        "godtatt av moderator",
+	AdmittedByNationalIDNorway: "godtatt med eID (norsk nummer)",
+}
 
 // ---- Policy --------------------------------------------------------------------
 
@@ -215,6 +243,13 @@ func QuorumAtLeast(minimum int) OwnerQuorum { return OwnerQuorum{Kind: "atLeast"
 
 // SigningRules are the two rules the agreement stands for.
 func (a OwnershipAgreement) SigningRules(ownerCount int) ([]SigningRule, error) {
+	return a.SigningRulesAdmittingMembers(ownerCount, false)
+}
+
+// SigningRulesAdmittingMembers adds, with admitsMembers, the rule that lets
+// one moderator or the owners by the roles quorum admit and revoke members.
+// Without it the rules, and so the policy hash, are as before membership.
+func (a OwnershipAgreement) SigningRulesAdmittingMembers(ownerCount int, admitsMembers bool) ([]SigningRule, error) {
 	roles := a.Roles.Required(ownerCount)
 	if roles < 0 {
 		return nil, fail("quorumCannotBeMet", RolesRuleID)
@@ -223,30 +258,63 @@ func (a OwnershipAgreement) SigningRules(ownerCount int) ([]SigningRule, error) 
 	if governance < 0 {
 		return nil, fail("quorumCannotBeMet", GovernanceRuleID)
 	}
-	return []SigningRule{
+	rules := []SigningRule{
 		{RuleID: RolesRuleID, AnyOf: []ApprovalClause{{Requirements: []RoleCount{{RoleOwner, int64(roles)}}, DistinctPersons: true}},
 			ActionClasses: append([]string{}, RoleActions...), ExcludedActions: []string{}},
 		{RuleID: GovernanceRuleID, AnyOf: []ApprovalClause{{Requirements: []RoleCount{{RoleOwner, int64(governance)}}, DistinctPersons: true}},
 			ActionClasses: []string{ActionPolicyAmend}, ExcludedActions: []string{}},
-	}, nil
+	}
+	if admitsMembers {
+		rules = append(rules, SigningRule{RuleID: MembershipRuleID, AnyOf: []ApprovalClause{
+			{Requirements: []RoleCount{{RoleModerator, 1}}, DistinctPersons: true},
+			{Requirements: []RoleCount{{RoleOwner, int64(roles)}}, DistinctPersons: true},
+		}, ActionClasses: append([]string{}, MembershipActions...), ExcludedActions: []string{}})
+	}
+	return rules, nil
 }
 
 // OwnerGroupPolicy is GovernancePolicy.ownerGroup.
 func OwnerGroupPolicy(policyID string, version int64, previous []byte, owners []IdentityPublicKeyDescriptor,
 	agreement OwnershipAgreement, validFrom string) (*GovernancePolicy, error) {
+	return OwnerGroupPolicyWithModerators(policyID, version, previous, owners, nil, false, agreement, validFrom)
+}
+
+// OwnerGroupPolicyWithModerators is GovernancePolicy.ownerGroup with
+// moderators and admitsMembers. An owner who is also a moderator is one
+// member with both roles. Any moderator implies admitsMembers.
+func OwnerGroupPolicyWithModerators(policyID string, version int64, previous []byte, owners, moderators []IdentityPublicKeyDescriptor,
+	admitsMembers bool, agreement OwnershipAgreement, validFrom string) (*GovernancePolicy, error) {
 	if len(owners) == 0 {
 		return nil, fail("noOwners")
 	}
 	seen := map[string]bool{}
-	members := make([]OrganizationMember, 0, len(owners))
 	for _, owner := range owners {
 		if seen[owner.UUID] {
 			return nil, fail("duplicateOwner", owner.UUID)
 		}
 		seen[owner.UUID] = true
-		members = append(members, OrganizationMember{Identity: owner, Roles: []string{RoleOwner}, ValidFrom: validFrom})
 	}
-	rules, err := agreement.SigningRules(len(owners))
+	moderatorIDs := map[string]bool{}
+	for _, moderator := range moderators {
+		if moderatorIDs[moderator.UUID] {
+			return nil, fail("duplicateModerator", moderator.UUID)
+		}
+		moderatorIDs[moderator.UUID] = true
+	}
+	members := make([]OrganizationMember, 0, len(owners)+len(moderators))
+	for _, owner := range owners {
+		roles := []string{RoleOwner}
+		if moderatorIDs[owner.UUID] {
+			roles = append(roles, RoleModerator)
+		}
+		members = append(members, OrganizationMember{Identity: owner, Roles: roles, ValidFrom: validFrom})
+	}
+	for _, moderator := range moderators {
+		if !seen[moderator.UUID] {
+			members = append(members, OrganizationMember{Identity: moderator, Roles: []string{RoleModerator}, ValidFrom: validFrom})
+		}
+	}
+	rules, err := agreement.SigningRulesAdmittingMembers(len(owners), admitsMembers || len(moderators) > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -789,6 +857,24 @@ func VerifyAmendment(current, next *GovernancePolicy, bundle *ApprovalBundle, an
 // UnsignedRoleCredential is OrganizationRoleCredential.unsigned: what the owners approve.
 func UnsignedRoleCredential(anchorID, credentialType string, custodian, subject IdentityPublicKeyDescriptor,
 	role string, cohort *string, validUntil string, policyHash []byte, issuedAt time.Time, claimUUID string) (*VCClaim, error) {
+	return unsignedRoleCredential(anchorID, credentialType, custodian, subject, role, cohort, validUntil, policyHash, issuedAt, claimUUID, "")
+}
+
+// UnsignedMembershipCredential is OrganizationRoleCredential.unsigned with
+// role "member" and admittedVia (AdmittedByModerator or AdmittedByNationalIDNorway).
+func UnsignedMembershipCredential(anchorID, credentialType string, custodian, subject IdentityPublicKeyDescriptor,
+	admittedVia string, validUntil string, policyHash []byte, issuedAt time.Time, claimUUID string) (*VCClaim, error) {
+	if _, known := AdmissionRoutes[admittedVia]; !known {
+		return nil, fail("unknownAdmissionRoute", admittedVia)
+	}
+	return unsignedRoleCredential(anchorID, credentialType, custodian, subject, RoleMember, nil, validUntil, policyHash, issuedAt, claimUUID, admittedVia)
+}
+
+func unsignedRoleCredential(anchorID, credentialType string, custodian, subject IdentityPublicKeyDescriptor,
+	role string, cohort *string, validUntil string, policyHash []byte, issuedAt time.Time, claimUUID, admittedVia string) (*VCClaim, error) {
+	if (role == RoleMember) != (admittedVia != "") {
+		return nil, fail("admittedViaOnlyOnMembership")
+	}
 	issuerDID, err := DIDKey(custodian)
 	if err != nil {
 		return nil, err
@@ -806,6 +892,9 @@ func UnsignedRoleCredential(anchorID, credentialType string, custodian, subject 
 	}
 	if cohort != nil {
 		body[roleFieldCohort] = *cohort
+	}
+	if admittedVia != "" {
+		body[RoleFieldAdmittedVia] = admittedVia
 	}
 	issued := ISO8601(issuedAt.Truncate(time.Second))
 	return &VCClaim{
@@ -844,6 +933,12 @@ func RoleSummary(claim *VCClaim, displayName string) string {
 	out := fmt.Sprintf("%s gir rollen «%s» til %s", displayName, orUnknown(roleFieldRole), orUnknown("id"))
 	if cohort, ok := text(roleFieldCohort); ok {
 		out += " i kullet " + cohort
+	}
+	if via, ok := text(RoleFieldAdmittedVia); ok {
+		if shown, known := AdmissionRoutes[via]; known {
+			via = shown
+		}
+		out += " (" + via + ")"
 	}
 	return out + ", gyldig til " + orUnknown(roleFieldValidUntil) + "."
 }
@@ -1027,6 +1122,10 @@ type RoleAccessRequest struct {
 	Registry               *CredentialStatusRegistry
 	Now                    time.Time
 	RequireRevocationCheck bool
+	// SubjectPath is the credentialSubject field compared with ExpectedRole.
+	// Empty means "role"; RoleFieldAdmittedVia asks for a way of admission,
+	// which only membership credentials carry.
+	SubjectPath string
 }
 
 // RoleAccessDecision is "trusted" or "untrusted", with TrustedIssuer reason codes.
@@ -1073,7 +1172,11 @@ func RoleAccess(claim *VCClaim, request RoleAccessRequest) RoleAccessDecision {
 			reasons = append(reasons, "revocation_check_unsupported")
 		}
 	}
-	if role, present := subject[roleFieldRole]; !present {
+	path := request.SubjectPath
+	if path == "" {
+		path = roleFieldRole
+	}
+	if role, present := subject[path]; !present {
 		reasons = append(reasons, "claim_subject_path_missing")
 	} else if text, _ := role.(string); text != request.ExpectedRole {
 		reasons = append(reasons, "claim_predicate_not_met")

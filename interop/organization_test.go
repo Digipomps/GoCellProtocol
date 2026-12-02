@@ -55,8 +55,8 @@ func loadOrgFixtures(t *testing.T) orgFixtures {
 		}
 		out.cases[c.ID] = c
 	}
-	if len(out.cases) != 23 {
-		t.Fatalf("want 23 org cases, got %d", len(out.cases))
+	if len(out.cases) != 30 {
+		t.Fatalf("want 30 org cases, got %d", len(out.cases))
 	}
 	return out
 }
