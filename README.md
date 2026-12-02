@@ -94,6 +94,16 @@ Swift vectors and show the Go server and client emit the same bytes. The cells
 that run the three flows on a Go scaffold, and Agreement admission, are not
 here yet.
 
+`interop/organization.go` is an organization owned by a group (governance
+policy, approvals, genesis seal, role credentials, status lists). The
+`interop/group_*.go` files are the pure parts of the group entity: anchor and
+cell names, the text rules and display-name folding, the definition file and
+its hashes, the message table, the approval challenge and its nonces, the
+proposal log, the node ledger and its verdicts, the `groupRole` condition and
+the contract of the two cells and the node directory. `group_test.go` runs
+every `group.*` case in the manifest and fails on a case type it does not know.
+The cells and the host stay in Swift.
+
 ## Upstream Monitoring
 
 The `CellProtocol Upstream Monitor` GitHub Actions workflow checks
