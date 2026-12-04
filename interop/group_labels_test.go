@@ -49,6 +49,13 @@ func groupSummaryTextCanonical(encoded []byte) ([]byte, error) {
 	if context.NextPolicy, err = policyOf("nextPolicy"); err != nil {
 		return nil, err
 	}
+	if raw, ok := input["previousCatalogue"]; ok {
+		previous, err := catalogueFromWire(raw)
+		if err != nil {
+			return nil, err
+		}
+		context.PreviousCatalogue = &previous
+	}
 	for id, name := range input["names"].(map[string]any) {
 		context.Names[id] = name.(string)
 	}

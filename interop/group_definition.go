@@ -131,8 +131,10 @@ func IsValidGroupRoleID(id string) bool { return IsValidGroupIdentifier(id) }
 
 // Validate: every id is well formed and used once; every role has at least
 // one label, each under a well-formed language tag and one that can be
-// shown; no two roles have the same label in one language, compared as
-// display names are.
+// shown; no two roles are shown with the same label in any language,
+// compared as display names are. Uniqueness is checked on what ResolveText
+// shows for every language that makes a difference (each key, its base
+// language, and a language no role has), after every label is checked.
 func (c GroupRoleCatalogue) Validate() error {
 	if c.Open {
 		return nil
@@ -141,7 +143,7 @@ func (c GroupRoleCatalogue) Validate() error {
 		return fail(GroupInvalidRoleCatalogue)
 	}
 	seen := map[string]bool{}
-	labelsSeen := map[string]map[string]bool{}
+	localeSet := map[string]bool{}
 	for _, role := range c.Roles {
 		if !IsValidGroupRoleID(role.ID) || seen[role.ID] || len(role.Labels) == 0 || len(role.Labels) > GroupMaximumLabelsPerRole {
 			return fail(GroupInvalidRoleCatalogue)
@@ -159,13 +161,34 @@ func (c GroupRoleCatalogue) Validate() error {
 				groupTextLength(label) > GroupMaximumRoleLabelLength || hasUnprintableInDisplayText(label) || folded == "" {
 				return fail(GroupInvalidRoleCatalogue)
 			}
-			if labelsSeen[locale] == nil {
-				labelsSeen[locale] = map[string]bool{}
+			localeSet[locale] = true
+			for _, piece := range strings.Split(locale, "-") {
+				if piece != "" {
+					localeSet[piece] = true
+					break
+				}
 			}
-			if labelsSeen[locale][folded] {
+		}
+	}
+	// "": a language no role has, shown through the fallback order.
+	requested := make([]string, 0, len(localeSet)+1)
+	for locale := range localeSet {
+		requested = append(requested, locale)
+	}
+	sort.Strings(requested)
+	requested = append([]string{""}, requested...)
+	for _, locale := range requested {
+		shown := map[string]bool{}
+		for _, role := range c.Roles {
+			resolved, ok := ResolveText(role.Labels, locale)
+			if !ok {
+				return fail(GroupInvalidRoleCatalogue)
+			}
+			folded := FoldGroupDisplayName(resolved.Value)
+			if shown[folded] {
 				return fail(GroupDuplicateRoleLabel)
 			}
-			labelsSeen[locale][folded] = true
+			shown[folded] = true
 		}
 	}
 	return nil

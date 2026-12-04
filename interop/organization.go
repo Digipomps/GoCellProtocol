@@ -1093,9 +1093,14 @@ func AmendmentSummary(current, next *GovernancePolicy) string {
 	}
 	changed := map[string]bool{}
 	for _, member := range next.Members {
+		// Whether or not the roles change too: a new key or new terms are
+		// named on their own, never hidden behind a grant or a withdrawal.
 		old, ok := currentMembers[member.Identity.UUID]
-		if !ok || !sameStringSet(old.Roles, member.Roles) {
+		if !ok {
 			continue
+		}
+		if !sameStringSet(old.Roles, member.Roles) {
+			old.Roles = append([]string(nil), member.Roles...)
 		}
 		if !sameModel(&old, &member) {
 			changed[member.Identity.UUID] = true

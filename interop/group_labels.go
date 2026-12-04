@@ -376,6 +376,10 @@ type GroupSummaryContext struct {
 	Names       map[string]string
 	Credentials map[string]GroupSummaryCredential
 	TimeZoneID  string
+	// PreviousCatalogue, for a catalogue proposal: the catalogue in force,
+	// so that a role that keeps its id and changes its label is said to
+	// change.
+	PreviousCatalogue *GroupRoleCatalogue
 }
 
 // GroupSummaryText is a signed summary as an approver reads it.
@@ -468,6 +472,31 @@ func (l GroupLabels) Render(payloadSummary string, context GroupSummaryContext) 
 			roles = append(roles, role(id, context.Policy))
 		}
 		say("summary.catalogue", map[string]string{"version": version, "roles": join(roles)})
+		if previous := context.PreviousCatalogue; previous != nil && !previous.Open {
+			for _, id := range summary.ListArg("roles") {
+				old, found := previous.Role(id)
+				if !found {
+					continue
+				}
+				if _, proposed := context.Catalogue.Role(id); !proposed {
+					continue
+				}
+				before := l.RoleName(id, GroupRoleCatalogue{Roles: []GroupRole{old}}, nil, locale)
+				after := l.RoleName(id, context.Catalogue, nil, locale)
+				if before.Text == after.Text {
+					continue
+				}
+				if before.Gap != nil {
+					gaps = append(gaps, *before.Gap)
+				}
+				if after.Gap != nil {
+					gaps = append(gaps, *after.Gap)
+				}
+				say("summary.catalogue-relabel", map[string]string{
+					"from": before.Text, "to": after.Text, "fingerprint": GroupLabelFingerprint(id),
+				})
+			}
+		}
 	case SummaryCatalogueOpen:
 		say("summary.catalogue-open", map[string]string{"version": text("version")})
 	default:

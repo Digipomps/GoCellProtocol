@@ -302,8 +302,8 @@ func groupCaseOutcome(t *testing.T, c fixtureCase, encoded []byte, tableDigest f
 
 func TestGroupFixturesEveryCaseMatchesSwift(t *testing.T) {
 	f := loadGroupFixtures(t)
-	if len(f.order) != 116 {
-		t.Errorf("want 116 group cases (CellProtocol 6f515ca), got %d", len(f.order))
+	if len(f.order) != 121 {
+		t.Errorf("want 121 group cases (CellProtocol, iteration 6 review: host template, shown-label and relabel cases), got %d", len(f.order))
 	}
 	var digest string
 	tableDigest := func() string {
