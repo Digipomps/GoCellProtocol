@@ -41,41 +41,24 @@ func loadOrgFixtures(t *testing.T) orgFixtures {
 		}
 		out.descriptors[party.Name] = descriptor
 	}
-	readCases := func(dir string, entries []fixtureEntry) {
-		for _, entry := range entries {
-			if entry.Flow != "org" {
-				continue
-			}
-			data, err := os.ReadFile(filepath.Join("testdata", dir, entry.File))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var c fixtureCase
-			if err := json.Unmarshal(data, &c); err != nil {
-				t.Fatal(err)
-			}
-			out.cases[c.ID] = c
+	for _, entry := range manifest.Cases {
+		if entry.Flow != "org" {
+			continue
 		}
-	}
-	readCases("v1", manifest.Cases)
-	if len(out.cases) != 23 {
-		t.Fatalf("want 23 org cases from the pinned upstream, got %d", len(out.cases))
-	}
-	// The membership cases (CellProtocol main, PR #120) are not in the pinned
-	// group-entity commit; they live in testdata/membership with their party.
-	membership := loadMembershipManifest(t)
-	for _, party := range membership.Parties {
-		seed, _ := hex.DecodeString(party.SeedHex)
-		out.keys[party.Name] = ed25519.NewKeyFromSeed(seed)
-		var descriptor IdentityPublicKeyDescriptor
-		if err := Decode(party.Descriptor, &descriptor); err != nil {
+		data, err := os.ReadFile(filepath.Join("testdata", "v1", entry.File))
+		if err != nil {
 			t.Fatal(err)
 		}
-		out.descriptors[party.Name] = descriptor
+		var c fixtureCase
+		if err := json.Unmarshal(data, &c); err != nil {
+			t.Fatal(err)
+		}
+		out.cases[c.ID] = c
 	}
-	readCases("membership", membership.Cases)
-	if len(out.cases) != 30 {
-		t.Fatalf("want 30 org cases, got %d", len(out.cases))
+	// CellProtocol 6f515ca: the organization cases, the membership cases
+	// (PR #120) and the iteration 6 policy validation cases, all in v1.
+	if len(out.cases) != 48 {
+		t.Fatalf("want 48 org cases, got %d", len(out.cases))
 	}
 	return out
 }
@@ -133,7 +116,9 @@ func TestOrganizationFixturesVerdictMatchesSwift(t *testing.T) {
 		c := f.cases[id]
 		var got string
 		switch m := f.decode(t, id).(type) {
-		case *GovernancePolicy, *OrganizationActionProposal:
+		case *GovernancePolicy:
+			got = VerdictOf(m.Validate())
+		case *OrganizationActionProposal:
 			got = "valid"
 		case *OrganizationGenesisSeal:
 			got = VerdictOf(m.Verify(policyOf(c)))
@@ -186,10 +171,23 @@ func TestOrganizationDerivedHashesAndSummaries(t *testing.T) {
 	}
 }
 
+// The role ids the Swift fixtures use (TestRoleIDs.swift): ids that mean nothing.
+const (
+	testRoleOwner      = "q7f2k9m4x1ta"
+	testRoleModerator  = "m8c3v6n2p5wb"
+	testRoleMember     = "h4j9s2d7l3ec"
+	testRoleStudent    = "t6g1b8z5r2nd"
+	testRoleResearcher = "y3w7e1u9i4of"
+	testRoleSupervisor = "p2a6s9d4f8gh"
+	testRoleAlumnus    = "c5x8r1t4y7ui"
+)
+
+func strPtr(text string) *string { return &text }
+
 func TestOrganizationGoBuildsTheSameAsSwift(t *testing.T) {
 	f := loadOrgFixtures(t)
-	v1, err := OwnerGroupPolicy("entity:interop-gruppe", 1, nil, []IdentityPublicKeyDescriptor{f.descriptors["alice"]},
-		RolesOneGovernanceAll, "2026-10-01T00:00:00Z")
+	v1, err := OwnerGroup{PolicyID: "entity:interop-gruppe", Owners: []IdentityPublicKeyDescriptor{f.descriptors["alice"]},
+		Agreement: RolesOneGovernanceAll, OwnerRoleID: testRoleOwner, ValidFrom: "2026-10-01T00:00:00Z"}.Policy()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +206,7 @@ func TestOrganizationGoBuildsTheSameAsSwift(t *testing.T) {
 	cohort := "MasterHAVEN26"
 	issuedAt, _ := ParseISO8601("2026-10-27T11:59:45Z")
 	credential, err := UnsignedRoleCredential("entity:interop-gruppe", "InteropGruppeRoleCredential", f.descriptors["custodian"],
-		f.descriptors["bob"], "researcher", &cohort, "2027-06-30", hash, issuedAt, "0201E000-0000-4000-8000-000000000001")
+		f.descriptors["bob"], testRoleResearcher, &cohort, "2027-06-30", hash, issuedAt, "0201E000-0000-4000-8000-000000000001", nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +247,8 @@ func (f orgFixtures) policy(t *testing.T, names []string, agreement OwnershipAgr
 	if previous != nil {
 		previousHash, _ = previous.PolicyHash()
 	}
-	policy, err := OwnerGroupPolicy(geAnchor, version, previousHash, owners, agreement, "2026-10-01T00:00:00Z")
+	policy, err := OwnerGroup{PolicyID: geAnchor, Version: version, PreviousPolicyHash: previousHash, Owners: owners,
+		Agreement: agreement, OwnerRoleID: testRoleOwner, ValidFrom: "2026-10-01T00:00:00Z"}.Policy()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,9 +264,15 @@ func (f orgFixtures) proposal(policy *GovernancePolicy, action, proposer, label 
 
 func (f orgFixtures) bundle(t *testing.T, proposal *OrganizationActionProposal, names ...string) *ApprovalBundle {
 	t.Helper()
+	return f.bundleAs(t, proposal, testRoleOwner, names...)
+}
+
+// bundleAs is a bundle whose approvers each approve holding role.
+func (f orgFixtures) bundleAs(t *testing.T, proposal *OrganizationActionProposal, role string, names ...string) *ApprovalBundle {
+	t.Helper()
 	bundle := &ApprovalBundle{Proposal: *proposal}
 	for _, name := range names {
-		approval, err := SignApproval(proposal, f.descriptors[name], f.signer(name), geApprove)
+		approval, err := SignApproval(proposal, f.descriptors[name], role, f.signer(name), geApprove)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -322,14 +327,14 @@ func TestGEAgreementTemplates(t *testing.T) {
 		action    string
 		want      string
 	}{
-		{RolesOneGovernanceAll, []string{"alice", "bob"}, []string{"alice"}, ActionRoleIssue, "met:roles:0"},
+		{RolesOneGovernanceAll, []string{"alice", "bob"}, []string{"alice"}, ActionRoleIssue, "met:" + AgreementRolesRuleID + ":0"},
 		{RolesOneGovernanceAll, []string{"alice", "bob"}, []string{"alice"}, ActionPolicyAmend, "clauseNotSatisfied"},
 		{AllTwo, []string{"alice", "bob"}, []string{"alice"}, ActionRoleIssue, "clauseNotSatisfied"},
-		{AllTwo, []string{"alice", "bob"}, []string{"alice", "bob"}, ActionPolicyAmend, "met:governance:0"},
-		{OneAlone, []string{"alice", "bob"}, []string{"bob"}, ActionPolicyAmend, "met:governance:0"},
+		{AllTwo, []string{"alice", "bob"}, []string{"alice", "bob"}, ActionPolicyAmend, "met:" + AgreementGovernanceRuleID + ":0"},
+		{OneAlone, []string{"alice", "bob"}, []string{"bob"}, ActionPolicyAmend, "met:" + AgreementGovernanceRuleID + ":0"},
 		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"alice"}, ActionRoleRevoke, "clauseNotSatisfied"},
-		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"bob", "mallory"}, ActionRoleRevoke, "met:roles:0"},
-		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"alice", "mallory"}, ActionPolicyAmend, "met:governance:0"},
+		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"bob", "mallory"}, ActionRoleRevoke, "met:" + AgreementRolesRuleID + ":0"},
+		{TwoOfThree, []string{"alice", "bob", "mallory"}, []string{"alice", "mallory"}, ActionPolicyAmend, "met:" + AgreementGovernanceRuleID + ":0"},
 	}
 	for _, c := range cases {
 		policy := f.policy(t, c.owners, c.agreement, 1, nil)
@@ -338,7 +343,8 @@ func TestGEAgreementTemplates(t *testing.T) {
 			t.Errorf("%s %v %s: %s, want %s", c.agreement.TemplateID, c.approvers, c.action, got, c.want)
 		}
 	}
-	if _, err := OwnerGroupPolicy(geAnchor, 1, nil, []IdentityPublicKeyDescriptor{f.descriptors["alice"]}, AllTwo, "2026-10-01T00:00:00Z"); VerdictOf(err) != "quorumCannotBeMet" {
+	if _, err := (OwnerGroup{PolicyID: geAnchor, Owners: []IdentityPublicKeyDescriptor{f.descriptors["alice"]}, Agreement: AllTwo,
+		OwnerRoleID: testRoleOwner, ValidFrom: "2026-10-01T00:00:00Z"}).Policy(); VerdictOf(err) != "quorumCannotBeMet" {
 		t.Errorf("impossible quorum: %v", err)
 	}
 }
@@ -378,7 +384,7 @@ func TestGEStatusMirrorRefusesOlderAndForgedLists(t *testing.T) {
 		t.Errorf("forged list: %s", got)
 	}
 	dedup := NewStatusList(geAnchor, "did:key:z", 3, geCreated, []string{"b", "a", "b"})
-	if dedup.Summary("G", []string{"b", "a"}) != "G trekker tilbake 2 rolle(r): a, b. Statusliste nr. 3." || len(dedup.RevokedCredentialIDs) != 2 {
+	if dedup.Summary("G", []string{"b", "a"}) != `{"args":{"count":"2","credentials":["a","b"],"group":"G","sequence":"3"},"code":"summary.role-revoke"}` || len(dedup.RevokedCredentialIDs) != 2 {
 		t.Errorf("status list not deduplicated and sorted like Swift: %v", dedup.RevokedCredentialIDs)
 	}
 }

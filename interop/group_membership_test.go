@@ -18,70 +18,43 @@ import (
 	"time"
 )
 
-// decisionFourRuleIDs maps the rule ids the membership fixtures were made
-// with (CellProtocol main, before decision 4) to the ids every policy has
-// since CellProtocol 4d2e732. No Swift commit holds both the membership
-// cases and the renamed ids yet, so the Go output is compared with the Swift
-// fixture under this one mapping and nothing else.
-var decisionFourRuleIDs = map[string]string{"roller": RolesRuleID, "styring": GovernanceRuleID}
-
-// renamedPolicy is the Swift fixture policy with only the two rule ids renamed.
-func renamedPolicy(t *testing.T, f orgFixtures, id string) *GovernancePolicy {
+// moderatedPolicy is org.policy.moderated built in Go: Alice owns the
+// group, Carol is moderator, with the Swift fixtures' role ids.
+func (f orgFixtures) moderatedPolicy(t *testing.T, owner, moderator, member string) *GovernancePolicy {
 	t.Helper()
-	policy := f.decode(t, id).(*GovernancePolicy)
-	renamed := false
-	for i, rule := range policy.Rules {
-		if next, ok := decisionFourRuleIDs[rule.RuleID]; ok {
-			policy.Rules[i].RuleID = next
-			renamed = true
-		}
-	}
-	if next, ok := decisionFourRuleIDs[policy.AmendmentRuleID]; ok {
-		policy.AmendmentRuleID = next
-	}
-	if !renamed {
-		t.Fatalf("%s carries no pre-decision-4 rule id; refresh this test", id)
+	policy, err := OwnerGroup{PolicyID: geAnchor, Owners: []IdentityPublicKeyDescriptor{f.descriptors["alice"]},
+		Agreement: RolesOneGovernanceAll, OwnerRoleID: owner, ModeratorRoleID: &moderator, MemberRoleID: &member,
+		ValidFrom: "2026-10-01T00:00:00Z", Moderators: []IdentityPublicKeyDescriptor{f.descriptors["carol"]}}.Policy()
+	if err != nil {
+		t.Fatal(err)
 	}
 	return policy
 }
 
 func TestMembershipGoBuildsTheSameAsSwift(t *testing.T) {
 	f := loadOrgFixtures(t)
-	moderated, err := OwnerGroupPolicyWithModerators(geAnchor, 1, nil, []IdentityPublicKeyDescriptor{f.descriptors["alice"]},
-		[]IdentityPublicKeyDescriptor{f.descriptors["carol"]}, false, RolesOneGovernanceAll, "2026-10-01T00:00:00Z")
-	if err != nil {
-		t.Fatal(err)
-	}
-	swiftPolicy := renamedPolicy(t, f, "org.policy.moderated")
-	if got, want := mustEncode(t, moderated), mustEncode(t, swiftPolicy); !bytes.Equal(got, want) {
-		t.Errorf("org.policy.moderated: Go output differs from Swift with the rule ids renamed\n got %s\nwant %s", got, want)
-	}
+	moderated := f.moderatedPolicy(t, testRoleOwner, testRoleModerator, testRoleMember)
+	expectEncoded(t, "org.policy.moderated", moderated, f)
 	hash, _ := moderated.PolicyHash()
-	swiftHash, _ := f.decode(t, "org.policy.moderated").(*GovernancePolicy).PolicyHash()
+	if !bytes.Equal(hash, b64(t, f.cases["org.policy.moderated"].Related["policyHashBase64"])) {
+		t.Error("org.policy.moderated: policy hash differs")
+	}
 	issuedAt, _ := ParseISO8601("2026-10-27T11:59:45Z")
 	for _, c := range []struct{ id, via, serial string }{
 		{"org.membership.moderator", AdmittedByModerator, "0101"},
 		{"org.membership.national-id", AdmittedByNationalIDNorway, "0102"},
 	} {
-		// Built over the pre-decision-4 policy hash, Go gives Swift's bytes.
-		old, err := UnsignedMembershipCredential(geAnchor, "InteropGruppeRoleCredential", f.descriptors["custodian"],
-			f.descriptors["bob"], c.via, "2027-06-30", swiftHash, issuedAt, "0201E000-0000-4000-8000-00000000"+c.serial)
+		credential, err := UnsignedRoleCredential(geAnchor, "InteropGruppeRoleCredential", f.descriptors["custodian"],
+			f.descriptors["bob"], testRoleMember, nil, "2027-06-30", hash, issuedAt, "0201E000-0000-4000-8000-00000000"+c.serial,
+			moderated.MemberRoleID, c.via)
 		if err != nil {
 			t.Fatal(err)
 		}
-		data, _ := old.UnsignedBytes()
-		old.Proof.SignatureData, _ = f.signer("custodian")(data)
-		expectEncoded(t, c.id, old, f)
-		// Over the renamed policy: the same credential with the new hash.
-		credential, err := UnsignedMembershipCredential(geAnchor, "InteropGruppeRoleCredential", f.descriptors["custodian"],
-			f.descriptors["bob"], c.via, "2027-06-30", hash, issuedAt, "0201E000-0000-4000-8000-00000000"+c.serial)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, _ = credential.UnsignedBytes()
+		data, _ := credential.UnsignedBytes()
 		credential.Proof.SignatureData, _ = f.signer("custodian")(data)
-		if !VerifyRoleCredential(credential) {
-			t.Errorf("%s: renamed credential does not verify", c.id)
+		expectEncoded(t, c.id, credential, f)
+		if !VerifyRoleCredential(credential) || !IsMembership(credential, moderated.MemberRoleID) {
+			t.Errorf("%s: does not verify as a membership", c.id)
 		}
 		if got, want := RoleSummary(credential, "Interop-gruppa (test)"), f.cases[c.id].Related["summary"]; got != want {
 			t.Errorf("%s summary %q, want %q", c.id, got, want)
@@ -103,23 +76,36 @@ func mustEncode(t *testing.T, model any) []byte {
 
 func TestPolicyWithoutModeratorsIsUnchanged(t *testing.T) {
 	f := loadOrgFixtures(t)
-	plain, err := OwnerGroupPolicyWithModerators(geAnchor, 1, nil, []IdentityPublicKeyDescriptor{f.descriptors["alice"]},
-		nil, false, RolesOneGovernanceAll, "2026-10-01T00:00:00Z")
+	plain, err := OwnerGroup{PolicyID: geAnchor, Owners: []IdentityPublicKeyDescriptor{f.descriptors["alice"]},
+		Agreement: RolesOneGovernanceAll, OwnerRoleID: testRoleOwner, ValidFrom: "2026-10-01T00:00:00Z"}.Policy()
 	if err != nil {
 		t.Fatal(err)
 	}
 	expectEncoded(t, "org.policy.v1", plain, f)
+	if plain.MemberRoleID != nil || plain.CoversMembership() {
+		t.Error("an owner group without moderators admits members")
+	}
 }
 
 func TestAdmittedViaOnlyOnMembership(t *testing.T) {
 	f := loadOrgFixtures(t)
 	now := time.Unix(0, 0)
-	if _, err := UnsignedRoleCredential(geAnchor, "X", f.descriptors["custodian"], f.descriptors["bob"], RoleMember, nil,
-		"2027-06-30", make([]byte, 32), now, "c"); VerdictOf(err) != "admittedViaOnlyOnMembership" {
+	member := strPtr(testRoleMember)
+	if _, err := UnsignedRoleCredential(geAnchor, "X", f.descriptors["custodian"], f.descriptors["bob"], testRoleMember, nil,
+		"2027-06-30", make([]byte, 32), now, "c", member, ""); VerdictOf(err) != "admittedViaOnlyOnMembership" {
 		t.Errorf("member without admittedVia: %v", err)
 	}
-	if _, err := UnsignedMembershipCredential(geAnchor, "X", f.descriptors["custodian"], f.descriptors["bob"], "national-id:SE",
-		"2027-06-30", make([]byte, 32), now, "c"); VerdictOf(err) != "unknownAdmissionRoute" {
+	if _, err := UnsignedRoleCredential(geAnchor, "X", f.descriptors["custodian"], f.descriptors["bob"], testRoleResearcher, nil,
+		"2027-06-30", make([]byte, 32), now, "c", member, AdmittedByModerator); VerdictOf(err) != "admittedViaOnlyOnMembership" {
+		t.Errorf("another role with admittedVia: %v", err)
+	}
+	// Without a member role nothing carries admittedVia.
+	if _, err := UnsignedRoleCredential(geAnchor, "X", f.descriptors["custodian"], f.descriptors["bob"], testRoleMember, nil,
+		"2027-06-30", make([]byte, 32), now, "c", nil, AdmittedByModerator); VerdictOf(err) != "admittedViaOnlyOnMembership" {
+		t.Errorf("admittedVia without a member role: %v", err)
+	}
+	if _, err := UnsignedRoleCredential(geAnchor, "X", f.descriptors["custodian"], f.descriptors["bob"], testRoleMember, nil,
+		"2027-06-30", make([]byte, 32), now, "c", member, "national-id:SE"); VerdictOf(err) != "unknownAdmissionRoute" {
 		t.Errorf("unknown route: %v", err)
 	}
 }
@@ -133,26 +119,48 @@ func TestModeratorAdmitsMembersButGivesNoOtherRole(t *testing.T) {
 		}
 	}
 	ownerAdmit := f.bundle(t, f.proposal(policy, ActionMembershipAdmit, "alice", "owner-admit"), "alice")
-	if got := BundleVerdict(policy, ownerAdmit, f.verifyAt); got != "met:medlemskap:1" {
+	if got := BundleVerdict(policy, ownerAdmit, f.verifyAt); got != "met:"+AgreementMembershipRuleID+":1" {
 		t.Errorf("owner admit: %s", got)
+	}
+	// The moderator approving as a member role it does not hold, or as the
+	// member role, is refused: the member role never approves.
+	carolAsMember := f.bundleAs(t, f.proposal(policy, ActionMembershipAdmit, "carol", "carol-member"), testRoleMember, "carol")
+	if got := BundleVerdict(policy, carolAsMember, f.verifyAt); got != "approverLacksRole" {
+		t.Errorf("carol as member: %s", got)
 	}
 }
 
 func TestOwnerWhoIsModeratorHasBothRoles(t *testing.T) {
 	f := loadOrgFixtures(t)
 	alice := f.descriptors["alice"]
-	policy, err := OwnerGroupPolicyWithModerators(geAnchor, 1, nil, []IdentityPublicKeyDescriptor{alice},
-		[]IdentityPublicKeyDescriptor{alice}, false, RolesOneGovernanceAll, "2026-10-01T00:00:00Z")
+	moderator, member := testRoleModerator, testRoleMember
+	group := OwnerGroup{PolicyID: geAnchor, Owners: []IdentityPublicKeyDescriptor{alice}, Agreement: RolesOneGovernanceAll,
+		OwnerRoleID: testRoleOwner, ModeratorRoleID: &moderator, MemberRoleID: &member, ValidFrom: "2026-10-01T00:00:00Z",
+		Moderators: []IdentityPublicKeyDescriptor{alice}}
+	policy, err := group.Policy()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(policy.Members) != 1 || strings.Join(policy.Members[0].Roles, ",") != "owner,moderator" {
+	if len(policy.Members) != 1 || strings.Join(policy.Members[0].Roles, ",") != testRoleOwner+","+testRoleModerator {
 		t.Errorf("members %+v", policy.Members)
 	}
 	carol := f.descriptors["carol"]
-	if _, err := OwnerGroupPolicyWithModerators(geAnchor, 1, nil, []IdentityPublicKeyDescriptor{alice},
-		[]IdentityPublicKeyDescriptor{carol, carol}, false, RolesOneGovernanceAll, "2026-10-01T00:00:00Z"); VerdictOf(err) != "duplicateModerator" {
+	group.Moderators = []IdentityPublicKeyDescriptor{carol, carol}
+	if _, err := group.Policy(); VerdictOf(err) != "duplicateModerator" {
 		t.Errorf("duplicate moderator: %v", err)
+	}
+	group.Moderators = []IdentityPublicKeyDescriptor{carol}
+	group.MemberRoleID = nil
+	if _, err := group.Policy(); VerdictOf(err) != "membershipRolesMissing" {
+		t.Errorf("moderators without a member role: %v", err)
+	}
+	group.MemberRoleID, group.ModeratorRoleID = &member, strPtr(testRoleOwner)
+	if _, err := group.Policy(); VerdictOf(err) != "moderatorRoleIsOwnerRole" {
+		t.Errorf("moderator role is the owner role: %v", err)
+	}
+	group.ModeratorRoleID, group.MemberRoleID = &moderator, strPtr(testRoleOwner)
+	if _, err := group.Policy(); VerdictOf(err) != "invalidPolicy" {
+		t.Errorf("member role is the owner role: %v", err)
 	}
 }
 
@@ -173,7 +181,7 @@ type membershipMatrix struct {
 
 func TestMembershipAccessMatrixMatchesSharedTable(t *testing.T) {
 	f := loadOrgFixtures(t)
-	raw, err := os.ReadFile(filepath.Join("testdata", "membership", "org.membership.access-matrix.json"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "v1", "org.membership.access-matrix.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +193,7 @@ func TestMembershipAccessMatrixMatchesSharedTable(t *testing.T) {
 		t.Fatalf("want 8 scenarios, got %d", len(matrix.Scenarios))
 	}
 	requirements := map[string][2]string{
-		"member":      {RoleFieldRole, RoleMember},
+		"member":      {RoleFieldRole, *f.decode(t, "org.policy.moderated").(*GovernancePolicy).MemberRoleID},
 		"national-id": {RoleFieldAdmittedVia, AdmittedByNationalIDNorway},
 	}
 	bob, _ := DIDKey(f.descriptors["bob"])
@@ -230,7 +238,7 @@ func TestMembershipAccessMatrixMatchesSharedTable(t *testing.T) {
 }
 
 func TestNationalIDPseudonymMatchesSwift(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("testdata", "membership", "org.membership.pseudonym-vectors.json"))
+	raw, err := os.ReadFile(filepath.Join("testdata", "v1", "org.membership.pseudonym-vectors.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

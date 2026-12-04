@@ -54,21 +54,6 @@ type fixtureEntry struct {
 	Type string `json:"type"`
 }
 
-// loadMembershipManifest reads testdata/membership/manifest.json: the
-// membership cases and the party (carol) they need, in the manifest format.
-func loadMembershipManifest(t *testing.T) fixtureManifest {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "membership", "manifest.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var manifest fixtureManifest
-	if err := json.Unmarshal(raw, &manifest); err != nil {
-		t.Fatal(err)
-	}
-	return manifest
-}
-
 func loadFixtures(t *testing.T) (fixtureManifest, map[string]fixtureCase) {
 	t.Helper()
 	dir := filepath.Join("testdata", "v1")

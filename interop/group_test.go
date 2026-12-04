@@ -4,7 +4,7 @@
 package interop
 
 // test.ge.group-interop (Go): every group.* case in testdata/v1 (copied from
-// CellProtocol 37f1d37) is recomputed from its wire bytes with the Go types
+// CellProtocol 6f515ca) is recomputed from its wire bytes with the Go types
 // and compared byte for byte and by verdict. An unknown case type fails the
 // test: no case is skipped.
 
@@ -31,7 +31,7 @@ var groupCaseTypes = []string{"GroupDefinition", "GroupDefinitionRefused", "Grou
 	"GroupDefinitionSeal", "GroupNames", "GroupNamesRefused", "GroupRoleCatalogue", "GroupApprovalChallengeInput",
 	"GroupProposalEvent", "GroupDisplayName", "GroupContract", "GroupRoleAgreementTemplate",
 	"GroupRoleAgreementTemplateRefused", "GroupLedgerRecord", "GroupLedgerHead", "GroupLedgerVerdictInput",
-	"GroupReceiptVerdictInput"}
+	"GroupReceiptVerdictInput", "GroupSummaryText", "GroupMembershipContract"}
 
 type groupFixtures struct {
 	manifest fixtureManifest
@@ -198,8 +198,8 @@ func groupCaseOutcome(t *testing.T, c fixtureCase, encoded []byte, tableDigest f
 		r.verdict = VerdictOf(err)
 		if err == nil {
 			r.canonical = must(CanonicalJSON(catalogue.wire(), FoundationOrder))
-			r.related["allowsStudent"] = strconv.FormatBool(catalogue.Allows("student"))
-			r.related["allowsModerator"] = strconv.FormatBool(catalogue.Allows("moderator"))
+			r.related["allowsStudent"] = strconv.FormatBool(catalogue.Allows(testRoleStudent))
+			r.related["allowsModerator"] = strconv.FormatBool(catalogue.Allows(testRoleModerator))
 		}
 	case "GroupApprovalChallengeInput":
 		var input GroupApprovalChallengeInput
@@ -224,6 +224,19 @@ func groupCaseOutcome(t *testing.T, c fixtureCase, encoded []byte, tableDigest f
 		r.verdict = "valid"
 	case "GroupContract":
 		r.canonical = must(CanonicalJSON(GroupContractObject(tableDigest()), FoundationOrder))
+		r.verdict = "valid"
+	case "GroupSummaryText":
+		r.canonical = must(groupSummaryTextCanonical(encoded))
+		r.verdict = "valid"
+		var input struct {
+			PayloadSummary string `json:"payloadSummary"`
+		}
+		if err := json.Unmarshal(encoded, &input); err != nil {
+			t.Fatal(err)
+		}
+		r.related["fingerprint"] = GroupLabelFingerprint(input.PayloadSummary)
+	case "GroupMembershipContract":
+		r.canonical = must(CanonicalJSON(goMembershipContractObject(t, encoded), FoundationOrder))
 		r.verdict = "valid"
 	case "GroupRoleAgreementTemplate", "GroupRoleAgreementTemplateRefused":
 		r.verdict = GroupRoleTemplateVerdict(encoded)
@@ -289,8 +302,8 @@ func groupCaseOutcome(t *testing.T, c fixtureCase, encoded []byte, tableDigest f
 
 func TestGroupFixturesEveryCaseMatchesSwift(t *testing.T) {
 	f := loadGroupFixtures(t)
-	if len(f.order) != 96 {
-		t.Errorf("want 96 group cases (CellProtocol 37f1d37), got %d", len(f.order))
+	if len(f.order) != 116 {
+		t.Errorf("want 116 group cases (CellProtocol 6f515ca), got %d", len(f.order))
 	}
 	var digest string
 	tableDigest := func() string {
@@ -398,7 +411,7 @@ func (f groupFixtures) interopDefinition(t *testing.T) *GroupDefinition {
 	}
 	messages, err := ValidateGroupMessageTable(map[string]string{
 		"requires.all":  "alle eiere",
-		"proposal.rule": "Regel «{rule}» krever {requires}. {approved} har godkjent.",
+		"proposal.rule": "«{rule}» krever {requires}. {approved} har godkjent.",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -406,12 +419,16 @@ func (f groupFixtures) interopDefinition(t *testing.T) *GroupDefinition {
 	until := "2026-10-08T00:00:00Z"
 	definition, err := ValidateGroupDefinition(GroupDefinitionDraft{GroupDefinition: GroupDefinition{
 		Anchor: anchor, Names: names, DisplayName: "Interop Group (test)", CredentialType: "InteropRoleCredential",
-		OwnershipTemplateID: RolesOneGovernanceAll.TemplateID, SealedAt: "2026-10-01T00:00:00Z", TimeZoneID: "Europe/Oslo",
-		InitialRoles:  GroupRoleCatalogue{Roles: []GroupRole{{"student", "Student"}, {"researcher", "Forsker (researcher)"}}},
+		OwnershipTemplateID: RolesOneGovernanceAll.TemplateID, OwnerRoleID: testRoleOwner,
+		SealedAt: "2026-10-01T00:00:00Z", TimeZoneID: "Europe/Oslo",
+		InitialRoles: GroupRoleCatalogue{Roles: []GroupRole{
+			{testRoleStudent, map[string]string{"nb-NO": "Student", "en-US": "Student"}},
+			{testRoleResearcher, map[string]string{"nb-NO": "Forsker", "en-US": "Researcher"}},
+		}},
 		PurposePrefix: "purpose://test.interop-group.",
 		Founders:      []IdentityPublicKeyDescriptor{f.parties["alice"], f.parties["bob"]},
 		CustodianKey:  f.parties["custodian"], CellOwnerKey: f.parties["group-cell-owner"],
-		KeyCustody: KeyCustodySoftwareTestKey, Messages: messages, Trust: GroupTrust{GenesisOpenUntil: &until},
+		KeyCustody: KeyCustodySoftwareTestKey, Messages: messages, Locale: strPtr("nb-NO"), Trust: GroupTrust{GenesisOpenUntil: &until},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -430,7 +447,7 @@ func (f groupFixtures) ledgerDefinition(t *testing.T, slug string, number int, d
 	_, cellOwner := interopParty(slug+"-cell-owner", "0D9A0000-0000-4000-8000-0000000C0"+n+"11")
 	definition, err := ValidateGroupDefinition(GroupDefinitionDraft{DerivedNames: true, GroupDefinition: GroupDefinition{
 		Anchor: anchor, DisplayName: displayName, CredentialType: "InteropLedgerRoleCredential",
-		OwnershipTemplateID: OneAlone.TemplateID, SealedAt: "2026-10-01T00:00:00Z", TimeZoneID: "UTC",
+		OwnershipTemplateID: OneAlone.TemplateID, OwnerRoleID: testRoleOwner, SealedAt: "2026-10-01T00:00:00Z", TimeZoneID: "UTC",
 		InitialRoles: GroupRoleCatalogue{Open: true}, PurposePrefix: "purpose://test." + slug + ".",
 		Founders: []IdentityPublicKeyDescriptor{f.parties[founder]}, CustodianKey: custodian, CellOwnerKey: cellOwner,
 		KeyCustody: KeyCustodySoftwareTestKey, Trust: GroupTrust{NodeLedger: true},
@@ -505,12 +522,20 @@ func TestGroupGoBuildsTheSameDefinition(t *testing.T) {
 func TestGroupMessageTableSays(t *testing.T) {
 	f := loadGroupFixtures(t)
 	messages := f.interopDefinition(t).Messages
-	got := messages.Sentence("proposal.rule", map[string]string{"rule": messages.RuleName(RolesRuleID), "requires": messages.Sentence("requires.all", nil), "approved": "1"})
-	if got != "Regel «roles» krever alle eiere. 1 har godkjent." {
+	// {rule} is the name of the proposal's action class, from the labels
+	// CellBase ships; a rule id is never shown.
+	rule := ShippedGroupLabels.ActionName(ActionRoleIssue, "nb-NO")
+	got := messages.Sentence("proposal.rule", map[string]string{"rule": rule.Text, "requires": messages.Sentence("requires.all", nil), "approved": "1"})
+	if got != "«Gi eller trekke rolle» krever alle eiere. 1 har godkjent." || rule.Gap != nil {
 		t.Errorf("sentence %q", got)
 	}
-	if messages.RuleName("medlemskap") != "medlemskap" || messages.RuleName(GovernanceRuleID) != "governance" {
-		t.Error("rule names")
+	for _, removed := range []string{"rule.roles", "rule.governance", "rule.membership", "agreement.template.all-two", "action.role", "catalogue.summary"} {
+		if IsGroupMessageCode(removed) {
+			t.Errorf("%s is still a message code: labels ship with CellBase, not in the group's table", removed)
+		}
+		if _, err := ValidateGroupMessageTable(map[string]string{removed: "x"}); VerdictOf(err) != GroupUnknownMessageCode {
+			t.Errorf("%s: %v", removed, err)
+		}
 	}
 	if messages.Pattern(GroupMessageValidUntilHint) != "yyyy-mm-dd" {
 		t.Error("the date hint is the date pattern in lower case")
@@ -540,8 +565,8 @@ func TestGroupMessageTableSays(t *testing.T) {
 			t.Errorf("%s: %v, want %s", sentences, err, want)
 		}
 	}
-	if code, ok := GroupTemplateMessageCode(AllTwo.TemplateID); !ok || GroupMessageNeutralEnglish(code) != "Everything needs two owners" {
-		t.Error("template label")
+	if name := ShippedGroupLabels.TemplateName(AllTwo.TemplateID, "en-US"); name.Text != "Everything needs two owners" || name.Gap != nil {
+		t.Errorf("template label %+v", name)
 	}
 }
 
@@ -777,7 +802,7 @@ func TestGroupNamesAndAnchors(t *testing.T) {
 func TestGroupRoleConditionReadsTrimmed(t *testing.T) {
 	anchor := "entity:interop-group"
 	base := GroupRoleCondition{UUID: "u", Name: "n", OrganizationAnchorID: anchor, IssuerDID: "did:key:z6Mk",
-		Role: "staff", CredentialKeypath: " identity.claims.house_staff\n", TrustContextID: "house.staff"}
+		Role: "w5e8r2t6y0ua", CredentialKeypath: " identity.claims.house_staff\n", TrustContextID: "house.staff"}
 	if base.Fault() != "" {
 		t.Fatalf("fault %s", base.Fault())
 	}
@@ -786,8 +811,24 @@ func TestGroupRoleConditionReadsTrimmed(t *testing.T) {
 	}
 	blank := " "
 	base.CredentialType = &blank
-	if requirement := base.Requirement(); requirement == nil || requirement.CredentialType != nil || requirement.Role != "staff" {
+	if requirement := base.Requirement(); requirement == nil || requirement.CredentialType != nil || requirement.Role != "w5e8r2t6y0ua" {
 		t.Errorf("requirement %+v", requirement)
+	}
+	// The role is an id, compared as given: a word, padding or a letter
+	// outside ASCII is refused, nothing is trimmed.
+	for _, role := range []string{"staff", "w5e8r2t6y0ua ", " w5e8r2t6y0u", "w5e8r2t6y0u\u00e5", "W5E8R2T6Y0UA"} {
+		refused := base
+		refused.Role = role
+		if refused.Fault() != GroupRoleRoleInvalid {
+			t.Errorf("role %q: fault %q", role, refused.Fault())
+		}
+	}
+	for _, role := range []string{""} {
+		missing := base
+		missing.Role = role
+		if missing.Fault() != GroupRoleRoleMissing {
+			t.Errorf("role %q: fault %q", role, missing.Fault())
+		}
 	}
 	marked := base
 	marked.IssuerDID = "did:key:́"
