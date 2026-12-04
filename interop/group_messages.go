@@ -97,6 +97,25 @@ var groupMessagePlaceholders = map[string][]string{
 	"new-role.rule":                       {"rule", "requires"},
 	"roles.count.many":                    {"count"},
 	"roles.count.with-revoked":            {"active", "count"},
+	"role.status.revoked-on":              {"date"},
+	"role.revoked-by":                     {"names"},
+	"proposal.title.owner-add":            {"names", "version"},
+	"proposal.title.owner-remove":         {"names", "version"},
+	"proposal.title.agreement":            {"template", "version"},
+	"journal.genesis":                     {"version", "names"},
+	"journal.genesis-one-owner":           {"version", "name"},
+	"journal.role-issued":                 {"role", "holder", "names"},
+	"journal.role-revoked":                {"role", "holder", "names"},
+	"journal.policy-amended":              {"version", "changes", "names"},
+	"journal.signed":                      {"summary", "names"},
+	"recipient.resolved-accepted":         {"label", "suffix"},
+	"my-role.issuer":                      {"group", "names"},
+	"my-role.issuer-revoked":              {"group", "names"},
+	"my-role.validity":                    {"date"},
+	"my-role.validity-revoked":            {"date"},
+	"my-role.validity-cohort":             {"cohort", "date"},
+	"my-role.validity-revoked-cohort":     {"cohort", "date"},
+	"my-role.revoked-note":                {"group", "role", "date"},
 }
 
 // GroupMessagePlaceholders is the sorted names a sentence for code may use as `{name}`.
@@ -113,7 +132,8 @@ func GroupMessageRequiredPlaceholders(code string) []string {
 	all := GroupMessagePlaceholders(code)
 	optional := ""
 	switch code {
-	case "new-role.preview", "new-role.preview-cohort", "owner.title", "new-role.title":
+	case "new-role.preview", "new-role.preview-cohort", "owner.title", "new-role.title", "my-role.issuer",
+		"my-role.issuer-revoked", "my-role.revoked-note":
 		optional = "group"
 	case "proposal.rule", "proposal.rule.none-approved":
 		optional = "rule"
@@ -137,6 +157,14 @@ func GroupMessageUnwordedFallsBackTo(code string) string {
 		return "requires.all"
 	case "proposal.rule.none-approved":
 		return "proposal.rule"
+	case "role.status.revoked-on":
+		return "role.status.revoked"
+	case "proposal.title.owner-add", "proposal.title.owner-remove", "proposal.title.agreement":
+		return "proposal.title.policy-amend-version"
+	case "journal.genesis-one-owner":
+		return "journal.genesis"
+	case "recipient.resolved-accepted":
+		return "recipient.resolved"
 	}
 	return ""
 }
@@ -375,6 +403,8 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "holder.unknown", NeutralEnglish: "unknown"},
 	{Code: "role.status.active", NeutralEnglish: "active"},
 	{Code: "role.status.revoked", NeutralEnglish: "revoked"},
+	{Code: "role.status.revoked-on", NeutralEnglish: "revoked {date}"},
+	{Code: "role.revoked-by", NeutralEnglish: "revoked by {names}"},
 	{Code: "roles.count.one", NeutralEnglish: "1 active"},
 	{Code: "roles.count.many", NeutralEnglish: "{count} active"},
 	{Code: "roles.count.with-revoked", NeutralEnglish: "{active}, {count} revoked"},
@@ -383,6 +413,9 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "proposal.title.policy-amend", NeutralEnglish: "Change policy"},
 	{Code: "proposal.title.policy-amend-version", NeutralEnglish: "Change policy (v{version})"},
 	{Code: "proposal.title.role-catalogue", NeutralEnglish: "Change role catalogue"},
+	{Code: "proposal.title.owner-add", NeutralEnglish: "Add {names} as owner (policy v{version})"},
+	{Code: "proposal.title.owner-remove", NeutralEnglish: "Remove {names} as owner (policy v{version})"},
+	{Code: "proposal.title.agreement", NeutralEnglish: "Switch the ownership agreement to “{template}” (policy v{version})"},
 	{Code: "proposal.expires", NeutralEnglish: "Expires {date}."},
 	{Code: "proposal.rule", NeutralEnglish: "{rule}: needs {requires}. {approved} approved."},
 	{Code: "proposal.rule.none-approved", NeutralEnglish: "{rule}: needs {requires}. Nobody has approved yet."},
@@ -391,8 +424,15 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "journal.rejected", NeutralEnglish: "Rejected by {actor}: {summary}"},
 	{Code: "journal.expired", NeutralEnglish: "Expired: {summary}"},
 	{Code: "journal.failed", NeutralEnglish: "Not signed: {summary}"},
+	{Code: "journal.genesis", NeutralEnglish: "Group created with policy v{version} (owners {names})"},
+	{Code: "journal.genesis-one-owner", NeutralEnglish: "Group created with policy v{version} ({name} the only owner)"},
+	{Code: "journal.role-issued", NeutralEnglish: "Role “{role}” given to {holder}, approved by {names}"},
+	{Code: "journal.role-revoked", NeutralEnglish: "Role “{role}” revoked for {holder}, approved by {names}"},
+	{Code: "journal.policy-amended", NeutralEnglish: "Policy v{version}: {changes} Approved by {names}."},
+	{Code: "journal.signed", NeutralEnglish: "{summary} Approved by {names}."},
 	{Code: "recipient.not-found", NeutralEnglish: "No recipient found for this reference."},
 	{Code: "recipient.resolved", NeutralEnglish: "{label} (identity …{suffix})"},
+	{Code: "recipient.resolved-accepted", NeutralEnglish: "{label} (identity …{suffix}), has accepted the invitation"},
 	{Code: "new-role.preview", NeutralEnglish: "{group} confirms that {who} is {role}, valid until {date}. The credential can be revoked."},
 	{Code: "new-role.preview-cohort", NeutralEnglish: "{group} confirms that {who} is {role} in the cohort {cohort}, valid until {date}. The credential can be revoked."},
 	{Code: "new-role.rule", NeutralEnglish: "{rule}: needs {requires}. You approve with a passkey, and the vault signs."},
@@ -429,4 +469,12 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "new-role.preview.heading", NeutralEnglish: "What the group signs"},
 	{Code: "new-role.submit", NeutralEnglish: "Approve and give role"},
 	{Code: "new-role.cancel", NeutralEnglish: "Cancel"},
+	{Code: "my-role.status.valid", NeutralEnglish: "valid"},
+	{Code: "my-role.issuer", NeutralEnglish: "Issued by {group}, approved by {names}"},
+	{Code: "my-role.issuer-revoked", NeutralEnglish: "Issued by {group}, revoked by {names}"},
+	{Code: "my-role.validity", NeutralEnglish: "Valid until {date}"},
+	{Code: "my-role.validity-cohort", NeutralEnglish: "Cohort {cohort} · valid until {date}"},
+	{Code: "my-role.validity-revoked", NeutralEnglish: "Was valid until {date}"},
+	{Code: "my-role.validity-revoked-cohort", NeutralEnglish: "Cohort {cohort} · was valid until {date}"},
+	{Code: "my-role.revoked-note", NeutralEnglish: "{group} revoked the role “{role}” on {date}. Cells that required it no longer let you in. Ask one of the owners if this is wrong."},
 }
