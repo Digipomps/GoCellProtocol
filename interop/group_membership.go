@@ -51,3 +51,159 @@ func GroupNationalIDPseudonym(key []byte, groupAnchorID, country, number string)
 	}
 	return hex.EncodeToString(mac.Sum(nil)), nil
 }
+
+// ---- The membership cell (iteration 6, access-in-agreement) --------------------------
+//
+// Moderators admit and remove members through a cell of their own, with its
+// own Agreement template; the group cell stays for owners only. Mirrors
+// GroupEntityContract.swift (GroupMembershipContract) and
+// GovernancePolicy+Access.swift.
+
+const (
+	MembershipContractLabel = "membership"
+	// GroupMembershipCellSuffix is GroupNames.membershipSuffix: the
+	// membership cell is named after the group cell.
+	GroupMembershipCellSuffix = "-membership"
+	// GroupAdmissionKeypath is the one condition both cells' templates carry.
+	GroupAdmissionKeypath = "target.admission.admitted"
+)
+
+var (
+	MembershipOpenKeys          = []string{"admission.admitted"}
+	MembershipReadKeys          = []string{"proposals.mine"}
+	MembershipWriteKeys         = []string{"admit.propose", "revoke.propose", "proposal.challenge", "proposal.approve", "proposal.reject"}
+	MembershipPurposeNames      = []string{"access-in-agreement"}
+	MembershipCellActionClasses = append([]string{}, MembershipActions...)
+)
+
+// MembershipCellName is the name of a group's membership cell.
+func (n GroupNames) MembershipCellName() string { return n.Group + GroupMembershipCellSuffix }
+
+func anyRoleIn(roles []string, wanted map[string]bool) bool {
+	for _, role := range roles {
+		if wanted[role] {
+			return true
+		}
+	}
+	return false
+}
+
+func rolesOf(rules []SigningRule) map[string]bool {
+	out := map[string]bool{}
+	for _, role := range clauseRoles(rules) {
+		out[role] = true
+	}
+	return out
+}
+
+// DecidingRules is GovernancePolicy.decidingRules: the amendment rule alone
+// for policy.amend, every rule covering the class otherwise.
+func (p *GovernancePolicy) DecidingRules(actionClass string) []SigningRule {
+	if actionClass == ActionPolicyAmend {
+		var out []SigningRule
+		for _, rule := range p.Rules {
+			if rule.RuleID == p.AmendmentRuleID {
+				out = append(out, rule)
+			}
+		}
+		return out
+	}
+	return p.RulesCovering(actionClass)
+}
+
+// MemberActingOn is GovernancePolicy.member(_:actingOn:): the member whose
+// key presented has (uuid, key, algorithm, curve; never the display name),
+// holding a role a rule deciding actionClass requires.
+func (p *GovernancePolicy) MemberActingOn(presented IdentityPublicKeyDescriptor, actionClass string) *OrganizationMember {
+	roles := rolesOf(p.DecidingRules(actionClass))
+	if len(roles) == 0 {
+		return nil
+	}
+	for i := range p.Members {
+		if sameKeyMaterial(p.Members[i].Identity, presented) && anyRoleIn(p.Members[i].Roles, roles) {
+			return &p.Members[i]
+		}
+	}
+	return nil
+}
+
+// MembershipCellRoles are the roles a rule naming membership.admit or
+// membership.revoke requires. A wildcard rule names neither.
+func (p *GovernancePolicy) MembershipCellRoles() map[string]bool {
+	var rules []SigningRule
+	for _, rule := range p.Rules {
+		for _, class := range rule.ActionClasses {
+			if contains(MembershipCellActionClasses, class) {
+				rules = append(rules, rule)
+				break
+			}
+		}
+	}
+	return rolesOf(rules)
+}
+
+// MembershipCellMember is the membership cell's condition: the member whose
+// key presented has, holding a role a rule for membership.* names, in a
+// policy that names its member role. nil for everyone else.
+func (p *GovernancePolicy) MembershipCellMember(presented IdentityPublicKeyDescriptor) *OrganizationMember {
+	if p.MemberRoleID == nil {
+		return nil
+	}
+	roles := p.MembershipCellRoles()
+	if len(roles) == 0 {
+		return nil
+	}
+	for i := range p.Members {
+		if sameKeyMaterial(p.Members[i].Identity, presented) && anyRoleIn(p.Members[i].Roles, roles) {
+			return &p.Members[i]
+		}
+	}
+	return nil
+}
+
+// GroupCellOwner is the group cell's condition in a ready group: the owner
+// (a member holding ownerRoleID) whose key presented has.
+func (p *GovernancePolicy) GroupCellOwner(presented IdentityPublicKeyDescriptor) *IdentityPublicKeyDescriptor {
+	for _, owner := range p.Owners() {
+		if sameKeyMaterial(owner, presented) {
+			found := owner
+			return &found
+		}
+	}
+	return nil
+}
+
+// sameKeyMaterial is GroupKeyMaterial.same: uuid, key, algorithm and curve,
+// with a non-empty uuid and key.
+func sameKeyMaterial(a, b IdentityPublicKeyDescriptor) bool {
+	return a.UUID != "" && len(a.PublicKey) > 0 && a.SameKey(b)
+}
+
+// GroupMembershipContractObject is the membership and group sections of
+// group.membership-contract.json: what the code says now.
+func GroupMembershipContractObject() map[string]any {
+	conditions := []any{map[string]any{"keypath": GroupAdmissionKeypath, "expectedValue": true}}
+	return map[string]any{
+		"membership": map[string]any{
+			"label":           MembershipContractLabel,
+			"open":            stringsAny(MembershipOpenKeys),
+			"read":            stringsAny(MembershipReadKeys),
+			"write":           stringsAny(MembershipWriteKeys),
+			"readPermission":  "r---",
+			"writePermission": "-w--",
+			"purposeNames":    stringsAny(MembershipPurposeNames),
+			"actionClasses":   stringsAny(MembershipCellActionClasses),
+			"cellNameSuffix":  GroupMembershipCellSuffix,
+			"template":        map[string]any{"admission": "automaticWhenConditionsMet", "conditions": conditions},
+		},
+		"group": map[string]any{"label": GroupContractLabel, "conditions": conditions},
+	}
+}
+
+func stringsAny(list []string) []any {
+	out := make([]any, len(list))
+	for i, item := range list {
+		out[i] = item
+	}
+	return out
+}

@@ -265,6 +265,7 @@ const (
 	GroupRoleInvalidAnchor        = "invalid_anchor"
 	GroupRoleIssuerNotDIDKey      = "issuer_not_did_key"
 	GroupRoleRoleMissing          = "role_missing"
+	GroupRoleRoleInvalid          = "role_invalid"
 	GroupRoleKeypathNotRequesters = "keypath_not_requesters"
 	GroupRoleTrustContextMissing  = "trust_context_missing"
 	GroupRoleConditionType        = "groupRole"
@@ -293,8 +294,12 @@ func (c *GroupRoleCondition) Fault() string {
 	if rest, ok := characterPrefix(c.IssuerDID, "did:key:"); !ok || rest == "" {
 		return GroupRoleIssuerNotDIDKey
 	}
-	if trimWhite(c.Role) == "" {
+	if c.Role == "" {
 		return GroupRoleRoleMissing
+	}
+	// The id as given, not trimmed: a role is a GroupIdentifier.
+	if !IsValidGroupIdentifier(c.Role) {
+		return GroupRoleRoleInvalid
 	}
 	if _, ok := c.CredentialPath(); !ok {
 		return GroupRoleKeypathNotRequesters

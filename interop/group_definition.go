@@ -28,6 +28,9 @@ const (
 	GroupInvalidTimeZone            = "invalid_time_zone"
 	GroupInvalidPurposePrefix       = "invalid_purpose_prefix"
 	GroupInvalidRoleCatalogue       = "invalid_role_catalogue"
+	GroupDuplicateRoleLabel         = "duplicate_role_label"
+	GroupInvalidLocale              = "invalid_locale"
+	GroupInvalidOwnerRoleID         = "invalid_owner_role_id"
 	GroupInvalidMessages            = "invalid_messages"
 	GroupInvalidKeyDescriptor       = "invalid_key_descriptor"
 	GroupUnknownOwnershipTemplate   = "unknown_ownership_template"
@@ -57,17 +60,21 @@ const (
 	GroupMaximumKeyUUIDLength        = 128
 	GroupMaximumTimeZoneIDLength     = 64
 	GroupMaximumRoles                = 64
-	GroupMaximumRoleIDLength         = 64
+	GroupMaximumRoleIDLength         = GroupIdentifierLength
 	GroupMaximumRoleLabelLength      = 120
+	GroupMaximumLabelsPerRole        = 16
 	GroupPurposeScheme               = "purpose://"
 	GroupDefinitionHashTag           = "haven.group.definition.v1\n"
 )
 
 // ---- Role catalogue ------------------------------------------------------------------
 
+// GroupRole is one role a group gives. The id means nothing
+// (GroupIdentifier); the labels, one per language tag, are only for
+// recognising it. They are group state outside the policy hash.
 type GroupRole struct {
-	ID    string `wire:"id"`
-	Label string `wire:"label"`
+	ID     string
+	Labels map[string]string
 }
 
 // GroupRoleCatalogue is closed (a list of roles) or open.
@@ -84,7 +91,11 @@ func (c GroupRoleCatalogue) wire() map[string]any {
 	}
 	roles := make([]any, len(c.Roles))
 	for i, role := range c.Roles {
-		roles[i] = map[string]any{"id": role.ID, "label": role.Label}
+		labels := map[string]any{}
+		for locale, label := range role.Labels {
+			labels[locale] = label
+		}
+		roles[i] = map[string]any{"id": role.ID, "labels": labels}
 	}
 	return map[string]any{"mode": "closed", "roles": roles}
 }
@@ -102,11 +113,26 @@ func (c GroupRoleCatalogue) Allows(roleID string) bool {
 	return false
 }
 
-func IsValidGroupRoleID(id string) bool {
-	return id != "" && groupTextLength(id) <= GroupMaximumRoleIDLength && id == trimWhite(id) && !hasUnprintable(id)
+// Role is the role with this id, when the catalogue is closed and lists it.
+func (c GroupRoleCatalogue) Role(roleID string) (GroupRole, bool) {
+	if c.Open {
+		return GroupRole{}, false
+	}
+	for _, role := range c.Roles {
+		if role.ID == roleID {
+			return role, true
+		}
+	}
+	return GroupRole{}, false
 }
 
-// Validate: every id is well formed and used once, every label can be shown.
+// IsValidGroupRoleID: a role id is a GroupIdentifier, checked as given.
+func IsValidGroupRoleID(id string) bool { return IsValidGroupIdentifier(id) }
+
+// Validate: every id is well formed and used once; every role has at least
+// one label, each under a well-formed language tag and one that can be
+// shown; no two roles have the same label in one language, compared as
+// display names are.
 func (c GroupRoleCatalogue) Validate() error {
 	if c.Open {
 		return nil
@@ -115,12 +141,32 @@ func (c GroupRoleCatalogue) Validate() error {
 		return fail(GroupInvalidRoleCatalogue)
 	}
 	seen := map[string]bool{}
+	labelsSeen := map[string]map[string]bool{}
 	for _, role := range c.Roles {
-		if !IsValidGroupRoleID(role.ID) || seen[role.ID] || trimWhite(role.Label) == "" ||
-			groupTextLength(role.Label) > GroupMaximumRoleLabelLength || hasUnprintableInDisplayText(role.Label) {
+		if !IsValidGroupRoleID(role.ID) || seen[role.ID] || len(role.Labels) == 0 || len(role.Labels) > GroupMaximumLabelsPerRole {
 			return fail(GroupInvalidRoleCatalogue)
 		}
 		seen[role.ID] = true
+		locales := make([]string, 0, len(role.Labels))
+		for locale := range role.Labels {
+			locales = append(locales, locale)
+		}
+		sort.Strings(locales)
+		for _, locale := range locales {
+			label := role.Labels[locale]
+			folded := FoldGroupDisplayName(label)
+			if !IsValidGroupLabelLocale(locale) || label != trimWhite(label) || label == "" ||
+				groupTextLength(label) > GroupMaximumRoleLabelLength || hasUnprintableInDisplayText(label) || folded == "" {
+				return fail(GroupInvalidRoleCatalogue)
+			}
+			if labelsSeen[locale] == nil {
+				labelsSeen[locale] = map[string]bool{}
+			}
+			if labelsSeen[locale][folded] {
+				return fail(GroupDuplicateRoleLabel)
+			}
+			labelsSeen[locale][folded] = true
+		}
 	}
 	return nil
 }
@@ -174,11 +220,19 @@ func decodeRoles(value any) ([]GroupRole, bool) {
 			return nil, false
 		}
 		id, okID := object["id"].(string)
-		label, okLabel := object["label"].(string)
-		if !okID || !okLabel {
+		rawLabels, okLabels := object["labels"].(map[string]any)
+		if !okID || !okLabels {
 			return nil, false
 		}
-		roles = append(roles, GroupRole{ID: id, Label: label})
+		labels := map[string]string{}
+		for locale, raw := range rawLabels {
+			label, ok := raw.(string)
+			if !ok {
+				return nil, false
+			}
+			labels[locale] = label
+		}
+		roles = append(roles, GroupRole{ID: id, Labels: labels})
 	}
 	return roles, true
 }
@@ -199,16 +253,30 @@ type GroupDefinition struct {
 	DisplayName         string
 	CredentialType      string
 	OwnershipTemplateID string
-	SealedAt            string
-	TimeZoneID          string
-	InitialRoles        GroupRoleCatalogue
-	PurposePrefix       string
-	Founders            []IdentityPublicKeyDescriptor
-	CustodianKey        IdentityPublicKeyDescriptor
-	CellOwnerKey        IdentityPublicKeyDescriptor
-	KeyCustody          string
-	Messages            GroupMessageTable
-	Trust               GroupTrust
+	// OwnerRoleID is the role the founders hold in policy version 1, and so
+	// the policy's ownerRoleID. An id that means nothing.
+	OwnerRoleID   string
+	SealedAt      string
+	TimeZoneID    string
+	InitialRoles  GroupRoleCatalogue
+	PurposePrefix string
+	Founders      []IdentityPublicKeyDescriptor
+	CustodianKey  IdentityPublicKeyDescriptor
+	CellOwnerKey  IdentityPublicKeyDescriptor
+	KeyCustody    string
+	Messages      GroupMessageTable
+	// Locale is the language the group's surfaces speak; nil is en-US.
+	// Outside the definition hash.
+	Locale *string
+	Trust  GroupTrust
+}
+
+// DisplayLocale is the language labels are shown in.
+func (d *GroupDefinition) DisplayLocale() string {
+	if d.Locale != nil {
+		return *d.Locale
+	}
+	return GroupLabelLocaleNeutral
 }
 
 // GroupDefinitionDraft is a definition before it is checked. Names nil gives
@@ -299,6 +367,12 @@ func ValidateGroupDefinition(draft GroupDefinitionDraft) (*GroupDefinition, erro
 	if err := d.InitialRoles.Validate(); err != nil {
 		return nil, err
 	}
+	if d.Locale != nil && !IsValidGroupLabelLocale(*d.Locale) {
+		return nil, fail(GroupInvalidLocale)
+	}
+	if !IsValidGroupIdentifier(d.OwnerRoleID) {
+		return nil, fail(GroupInvalidOwnerRoleID)
+	}
 	agreement, ok := ownershipAgreement(d.OwnershipTemplateID)
 	if !ok {
 		return nil, fail(GroupUnknownOwnershipTemplate, d.OwnershipTemplateID)
@@ -336,7 +410,7 @@ func ValidateGroupDefinition(draft GroupDefinitionDraft) (*GroupDefinition, erro
 		}
 	}
 	if len(d.Founders) > 0 {
-		if _, err := agreement.SigningRules(len(d.Founders)); err != nil {
+		if _, err := agreement.SigningRules(len(d.Founders), d.OwnerRoleID, nil); err != nil {
 			return nil, fail(GroupOwnershipTemplateUnmet)
 		}
 	}
@@ -363,12 +437,12 @@ func (d *GroupDefinition) WithTrust(trust GroupTrust) (*GroupDefinition, error) 
 
 var (
 	groupFileKeys = []string{"anchorID", "names", "displayName", "credentialType", "founders", "custodianKey",
-		"cellOwnerKey", "ownershipTemplateID", "sealedAt", "timeZoneID", "initialRoles", "purposePrefix",
-		"keyCustody", "messages", "genesisOpenUntil"}
+		"cellOwnerKey", "ownershipTemplateID", "ownerRoleID", "sealedAt", "timeZoneID", "initialRoles", "purposePrefix",
+		"keyCustody", "messages", "locale", "genesisOpenUntil"}
 	groupDescriptorKeys = []string{"uuid", "displayName", "publicKey", "algorithm", "curveType"}
 	groupNamesKeys      = []string{"group", "vault"}
 	groupCatalogueKeys  = []string{"mode", "roles"}
-	groupRoleKeys       = []string{"id", "label"}
+	groupRoleKeys       = []string{"id", "labels"}
 	curveAlgorithms     = []string{"ECDSA", "EdDSA", "ECIES", "EEECC", "ECDH", "X25519", "FHMQV"}
 	curveTypes          = []string{"secp256k1", "P-256", "Curve25519"}
 )
@@ -508,18 +582,19 @@ func decodeGroupDefinition(data []byte, recorded bool) (*GroupDefinition, error)
 	undecodable := fail(GroupUndecodable)
 	text := func(key string) (string, bool) { s, ok := top[key].(string); return s, ok }
 	var file struct {
-		anchorID, displayName, credentialType, ownershipTemplateID, sealedAt, timeZoneID, purposePrefix, keyCustody string
-		names                                                                                                       *GroupNames
-		founders                                                                                                    []IdentityPublicKeyDescriptor
-		custodianKey, cellOwnerKey                                                                                  IdentityPublicKeyDescriptor
-		mode                                                                                                        string
-		roles                                                                                                       []GroupRole
-		hasRoles                                                                                                    bool
-		messages                                                                                                    map[string]string
-		genesisOpenUntil                                                                                            *string
+		anchorID, displayName, credentialType, ownershipTemplateID, ownerRoleID, sealedAt, timeZoneID, purposePrefix, keyCustody string
+		names                                                                                                                    *GroupNames
+		founders                                                                                                                 []IdentityPublicKeyDescriptor
+		custodianKey, cellOwnerKey                                                                                               IdentityPublicKeyDescriptor
+		mode                                                                                                                     string
+		roles                                                                                                                    []GroupRole
+		hasRoles                                                                                                                 bool
+		messages                                                                                                                 map[string]string
+		genesisOpenUntil                                                                                                         *string
+		locale                                                                                                                   *string
 	}
 	for key, target := range map[string]*string{"anchorID": &file.anchorID, "displayName": &file.displayName,
-		"credentialType": &file.credentialType, "ownershipTemplateID": &file.ownershipTemplateID, "sealedAt": &file.sealedAt,
+		"credentialType": &file.credentialType, "ownershipTemplateID": &file.ownershipTemplateID, "ownerRoleID": &file.ownerRoleID, "sealedAt": &file.sealedAt,
 		"timeZoneID": &file.timeZoneID, "purposePrefix": &file.purposePrefix, "keyCustody": &file.keyCustody} {
 		s, ok := text(key)
 		if !ok {
@@ -587,6 +662,13 @@ func decodeGroupDefinition(data []byte, recorded bool) (*GroupDefinition, error)
 		}
 		file.genesisOpenUntil = &until
 	}
+	if raw, present := top["locale"]; present {
+		locale, ok := raw.(string)
+		if !ok {
+			return nil, undecodable
+		}
+		file.locale = &locale
+	}
 
 	anchor, err := ParseGroupAnchor(file.anchorID)
 	if err != nil {
@@ -619,6 +701,8 @@ func decodeGroupDefinition(data []byte, recorded bool) (*GroupDefinition, error)
 	draft.DisplayName = file.displayName
 	draft.CredentialType = file.credentialType
 	draft.OwnershipTemplateID = file.ownershipTemplateID
+	draft.OwnerRoleID = file.ownerRoleID
+	draft.Locale = file.locale
 	draft.SealedAt = file.sealedAt
 	draft.TimeZoneID = file.timeZoneID
 	draft.PurposePrefix = file.purposePrefix
@@ -658,12 +742,16 @@ func (d *GroupDefinition) fileWire() map[string]any {
 		"custodianKey":        descriptorWire(d.CustodianKey),
 		"cellOwnerKey":        descriptorWire(d.CellOwnerKey),
 		"ownershipTemplateID": d.OwnershipTemplateID,
+		"ownerRoleID":         d.OwnerRoleID,
 		"sealedAt":            d.SealedAt,
 		"timeZoneID":          d.TimeZoneID,
 		"initialRoles":        d.InitialRoles.wire(),
 		"purposePrefix":       d.PurposePrefix,
 		"keyCustody":          d.KeyCustody,
 		"messages":            messages,
+	}
+	if d.Locale != nil {
+		wire["locale"] = *d.Locale
 	}
 	if !d.Trust.NodeLedger && d.Trust.GenesisOpenUntil != nil {
 		wire["genesisOpenUntil"] = *d.Trust.GenesisOpenUntil
@@ -677,11 +765,12 @@ func (d *GroupDefinition) CanonicalFileData() ([]byte, error) {
 }
 
 // DefinitionHashInput is the tag and the canonical fields without the
-// initial roles, the sentences and the trust anchor.
+// initial roles, the sentences, the language and the trust anchor.
 func (d *GroupDefinition) DefinitionHashInput() ([]byte, error) {
 	wire := d.fileWire()
 	delete(wire, "initialRoles")
 	delete(wire, "messages")
+	delete(wire, "locale")
 	delete(wire, "genesisOpenUntil")
 	canonical, err := CanonicalJSON(wire, FoundationOrder)
 	if err != nil {
@@ -708,7 +797,8 @@ func (d *GroupDefinition) InitialPolicy() (*GovernancePolicy, error) {
 	if !ok {
 		return nil, fail(GroupUnknownOwnershipTemplate, d.OwnershipTemplateID)
 	}
-	return OwnerGroupPolicy(d.Anchor.ID, 1, nil, d.Founders, agreement, d.SealedAt)
+	return OwnerGroup{PolicyID: d.Anchor.ID, Version: 1, Owners: d.Founders, Agreement: agreement,
+		OwnerRoleID: d.OwnerRoleID, ValidFrom: d.SealedAt}.Policy()
 }
 
 // UnsignedSeal is the seal the founders sign, without signatures.

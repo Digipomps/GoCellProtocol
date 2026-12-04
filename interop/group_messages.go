@@ -30,8 +30,6 @@ const (
 	GroupMinimumKeyNoteLetters  = 8
 
 	GroupMessageKeyNoteSoftware    = "key.note.software"
-	GroupMessageRuleRoles          = "rule.roles"
-	GroupMessageRuleGovernance     = "rule.governance"
 	GroupMessageDateFormat         = "format.date"
 	GroupMessageDayMonthFormat     = "format.day-month"
 	GroupMessageDayMonthTimeFormat = "format.day-month-time"
@@ -40,7 +38,6 @@ const (
 	GroupMessageValidUntilHint     = "new-role.valid-until.placeholder"
 	GroupSurfaceOwner              = "owner"
 	GroupSurfaceNewRole            = "new-role"
-	groupMessageTemplatePrefix     = "agreement.template."
 )
 
 type groupMessageCodeInfo struct {
@@ -75,6 +72,9 @@ func GroupMessageNeutralEnglish(code string) string {
 
 var groupMessagePlaceholders = map[string][]string{
 	"requires.count":                      {"count"},
+	"requires.moderator-count":            {"count"},
+	"requires.both":                       {"first", "second"},
+	"requires.either":                     {"first", "second"},
 	"policy.label":                        {"version", "date"},
 	"owner.since":                         {"date"},
 	"role.valid-until":                    {"date"},
@@ -94,7 +94,6 @@ var groupMessagePlaceholders = map[string][]string{
 	"owner.title":                         {"group"},
 	"new-role.title":                      {"group"},
 	"new-role.rule":                       {"rule", "requires"},
-	"catalogue.summary":                   {"roles"},
 	"roles.count.many":                    {"count"},
 	"roles.count.with-revoked":            {"active", "count"},
 }
@@ -156,23 +155,6 @@ func GroupMessageKind(code string) string {
 	return "sentence"
 }
 
-// GroupRuleMessageCode is the code that names one of the two agreement rules.
-func GroupRuleMessageCode(ruleID string) (string, bool) {
-	switch ruleID {
-	case RolesRuleID:
-		return GroupMessageRuleRoles, true
-	case GovernanceRuleID:
-		return GroupMessageRuleGovernance, true
-	}
-	return "", false
-}
-
-// GroupTemplateMessageCode is the label code of an ownership agreement template.
-func GroupTemplateMessageCode(templateID string) (string, bool) {
-	code := groupMessageTemplatePrefix + templateID
-	return code, IsGroupMessageCode(code)
-}
-
 // GroupMessageTable holds what one group words differently.
 type GroupMessageTable struct {
 	Sentences map[string]string
@@ -208,14 +190,6 @@ func (t GroupMessageTable) Pattern(code string) string {
 		return strings.ToLower(t.Pattern(GroupMessageDateFormat))
 	}
 	return GroupMessageNeutralEnglish(code)
-}
-
-// RuleName is what a surface calls the rule ruleID.
-func (t GroupMessageTable) RuleName(ruleID string) string {
-	if code, ok := GroupRuleMessageCode(ruleID); ok {
-		return t.Sentence(code, nil)
-	}
-	return ruleID
 }
 
 // Sentence replaces each `{name}` once; a value is never read as a pattern.
@@ -358,21 +332,18 @@ func validateGroupSentence(sentence, code string) error {
 
 var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "key.note.software", NeutralEnglish: "Test key: the group key is held in software on this node."},
-	{Code: "agreement.template.roles-one-governance-all", NeutralEnglish: "Roles: one owner · Governance: all owners"},
-	{Code: "agreement.template.all-two", NeutralEnglish: "Everything needs two owners"},
-	{Code: "agreement.template.one-alone", NeutralEnglish: "One owner alone for everything"},
-	{Code: "agreement.template.two-of-three", NeutralEnglish: "Two of three owners for everything"},
 	{Code: "requires.one", NeutralEnglish: "one owner"},
 	{Code: "requires.two", NeutralEnglish: "two owners"},
 	{Code: "requires.three", NeutralEnglish: "three owners"},
 	{Code: "requires.count", NeutralEnglish: "{count} owners"},
 	{Code: "requires.all", NeutralEnglish: "all owners"},
 	{Code: "requires.unknown", NeutralEnglish: "unknown"},
+	{Code: "requires.moderator-one", NeutralEnglish: "one moderator"},
+	{Code: "requires.moderator-count", NeutralEnglish: "{count} moderators"},
+	{Code: "requires.both", NeutralEnglish: "{first} and {second}"},
+	{Code: "requires.either", NeutralEnglish: "{first}, or {second}"},
 	{Code: "policy.label", NeutralEnglish: "Policy v{version} · since {date}"},
 	{Code: "owner.since", NeutralEnglish: "owner since {date}"},
-	{Code: "action.role", NeutralEnglish: "Give or revoke a role"},
-	{Code: "action.owner", NeutralEnglish: "Add or remove an owner"},
-	{Code: "action.agreement", NeutralEnglish: "Change the ownership agreement"},
 	{Code: "role.valid-until", NeutralEnglish: "valid until {date}"},
 	{Code: "role.given-by", NeutralEnglish: "given by {names}"},
 	{Code: "identity.short", NeutralEnglish: "identity …{suffix}"},
@@ -388,11 +359,7 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "proposal.title.policy-amend-version", NeutralEnglish: "Change policy (v{version})"},
 	{Code: "proposal.title.role-catalogue", NeutralEnglish: "Change role catalogue"},
 	{Code: "proposal.expires", NeutralEnglish: "Expires {date}."},
-	{Code: "proposal.rule", NeutralEnglish: "Rule \"{rule}\" needs {requires}. {approved} approved."},
-	{Code: "rule.roles", NeutralEnglish: "roles"},
-	{Code: "rule.governance", NeutralEnglish: "governance"},
-	{Code: "catalogue.summary", NeutralEnglish: "Role catalogue: {roles}"},
-	{Code: "catalogue.summary-open", NeutralEnglish: "Role catalogue: any role"},
+	{Code: "proposal.rule", NeutralEnglish: "{rule}: needs {requires}. {approved} approved."},
 	{Code: "journal.created", NeutralEnglish: "Proposal: {summary}"},
 	{Code: "journal.approved", NeutralEnglish: "Approved by {actor}: {summary}"},
 	{Code: "journal.rejected", NeutralEnglish: "Rejected by {actor}: {summary}"},
@@ -402,7 +369,7 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "recipient.resolved", NeutralEnglish: "{label} (identity …{suffix})"},
 	{Code: "new-role.preview", NeutralEnglish: "{group} confirms that {who} is {role}, valid until {date}. The credential can be revoked."},
 	{Code: "new-role.preview-cohort", NeutralEnglish: "{group} confirms that {who} is {role} in the cohort {cohort}, valid until {date}. The credential can be revoked."},
-	{Code: "new-role.rule", NeutralEnglish: "Rule \"{rule}\" needs {requires}. You approve with a passkey, and the vault signs."},
+	{Code: "new-role.rule", NeutralEnglish: "{rule}: needs {requires}. You approve with a passkey, and the vault signs."},
 	{Code: "format.date", NeutralEnglish: "yyyy-MM-dd"},
 	{Code: "format.day-month", NeutralEnglish: "MM-dd"},
 	{Code: "format.day-month-time", NeutralEnglish: "MM-dd HH:mm"},

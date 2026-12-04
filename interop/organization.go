@@ -28,8 +28,10 @@ package interop
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 	"time"
@@ -42,31 +44,21 @@ const (
 	ActionPolicyAmend       = "policy.amend"
 	ActionWildcard          = "*"
 
-	RoleOwner     = "owner"
-	RoleModerator = "moderator"
-
-	// Admit or revoke a member (role "member") and nothing else, so a
-	// moderator cannot give any other role.
+	// Admit or revoke a member (the policy's memberRoleID) and nothing else,
+	// so a moderator cannot give any other role.
 	// purpose://candidate.medlemsbevis-gruppe.moderator-admits
 	ActionMembershipAdmit  = "membership.admit"
 	ActionMembershipRevoke = "membership.revoke"
-	// MembershipRuleID is present only in a policy that admits members: one
-	// moderator, or owners by the roles quorum.
-	MembershipRuleID = "medlemskap"
+	membershipActionPrefix = "membership."
 
-	// Only membership credentials (role "member") carry admittedVia, so an
-	// Agreement condition on it can only be met by a member. The credential
-	// never carries the national-ID pseudonym.
-	RoleMember                 = "member"
+	// Only membership credentials (role memberRoleID) carry admittedVia, so
+	// an Agreement condition on it can only be met by a member. The
+	// credential never carries the national-ID pseudonym.
 	RoleFieldRole              = roleFieldRole
 	RoleFieldAdmittedVia       = "admittedVia"
 	AdmittedByModerator        = "moderator"
 	AdmittedByNationalIDNorway = "national-id:NO"
 
-	// The two rules an ownership agreement builds. Neutral English ids since
-	// decision 4 (CellProtocol 4d2e732): they enter every policy hash.
-	RolesRuleID           = "roles"
-	GovernanceRuleID      = "governance"
 	AgreementEvidenceKind = "ownershipAgreement"
 	GenericRoleCredential = "OrganizationRoleCredential"
 	DefaultMirrorMaxAge   = 600 * time.Second
@@ -86,10 +78,49 @@ var RoleActions = []string{ActionRoleIssue, ActionRoleRevoke, ActionRoleStatusPu
 // MembershipActions are the action classes the membership rule governs.
 var MembershipActions = []string{ActionMembershipAdmit, ActionMembershipRevoke}
 
-// AdmissionRoutes maps an admittedVia value to what the owner or moderator is shown.
-var AdmissionRoutes = map[string]string{
-	AdmittedByModerator:        "godtatt av moderator",
-	AdmittedByNationalIDNorway: "godtatt med eID (norsk nummer)",
+// AdmissionRoutes are the admittedVia values a membership credential may
+// carry. What a person is shown for one is a label (admitted-via.<value>
+// in group-labels.v1.json).
+var AdmissionRoutes = []string{AdmittedByModerator, AdmittedByNationalIDNorway}
+
+// ---- Ids that mean nothing (GroupIdentifier) ---------------------------------------
+
+// purpose://candidate.informasjonssystemer-gruppeentitet.role-node
+//
+// A role, a rule or a template a group or a template makes is pointed at by
+// an id that means nothing: ASCII [a-z0-9-], exactly GroupIdentifierLength
+// bytes, checked as given. No code knows a role by its word; the policy says
+// which role owns the group and which a membership credential carries.
+const (
+	GroupIdentifierLength   = 12
+	GroupIdentifierAlphabet = "abcdefghijklmnopqrstuvwxyz0123456789-"
+)
+
+// IsValidGroupIdentifier is GroupIdentifier.isValid: exactly 12 bytes, each in the alphabet.
+func IsValidGroupIdentifier(id string) bool {
+	if len(id) != GroupIdentifierLength {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		if strings.IndexByte(GroupIdentifierAlphabet, id[i]) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// RandomGroupIdentifier is GroupIdentifier.random: letters and digits only.
+func RandomGroupIdentifier() string {
+	const pool = "abcdefghijklmnopqrstuvwxyz0123456789"
+	out := make([]byte, GroupIdentifierLength)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, big.NewInt(int64(len(pool))))
+		if err != nil {
+			panic(err)
+		}
+		out[i] = pool[n.Int64()]
+	}
+	return string(out)
 }
 
 // ---- Policy --------------------------------------------------------------------
@@ -141,6 +172,8 @@ type GovernancePolicy struct {
 	Members            []OrganizationMember      `wire:"members"`
 	Rules              []SigningRule             `wire:"rules"`
 	AmendmentRuleID    string                    `wire:"amendmentRuleID"`
+	OwnerRoleID        string                    `wire:"ownerRoleID"`
+	MemberRoleID       *string                   `wire:"memberRoleID,opt"`
 	Evidence           []PolicyEvidenceReference `wire:"evidence"`
 	ValidFrom          string                    `wire:"validFrom"`
 }
@@ -150,15 +183,206 @@ func (*GovernancePolicy) ExcludedFromSignature() []string { return nil }
 // PolicyHash is SHA-256 of the canonical bytes.
 func (p *GovernancePolicy) PolicyHash() ([]byte, error) { return hashOf(p) }
 
-// Owners are the members holding the owner role.
+// Owners are the members holding the policy's ownerRoleID.
 func (p *GovernancePolicy) Owners() []IdentityPublicKeyDescriptor {
 	var out []IdentityPublicKeyDescriptor
 	for _, member := range p.Members {
-		if contains(member.Roles, RoleOwner) {
+		if contains(member.Roles, p.OwnerRoleID) {
 			out = append(out, member.Identity)
 		}
 	}
 	return out
+}
+
+// Rule is the rule with this id. Ids are unique in a valid policy.
+func (p *GovernancePolicy) Rule(id string) *SigningRule {
+	for i := range p.Rules {
+		if p.Rules[i].RuleID == id {
+			return &p.Rules[i]
+		}
+	}
+	return nil
+}
+
+// Covers is GovernancePolicyEvaluator.covers: the rule names the class or the wildcard.
+func Covers(rule SigningRule, actionClass string) bool {
+	return contains(rule.ActionClasses, actionClass) || contains(rule.ActionClasses, ActionWildcard)
+}
+
+// RulesCovering is every rule that covers actionClass, in policy order.
+func (p *GovernancePolicy) RulesCovering(actionClass string) []SigningRule {
+	var out []SigningRule
+	for _, rule := range p.Rules {
+		if Covers(rule, actionClass) {
+			out = append(out, rule)
+		}
+	}
+	return out
+}
+
+func namesMembershipClass(rule SigningRule) bool {
+	for _, class := range rule.ActionClasses {
+		if strings.HasPrefix(class, membershipActionPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// CoversMembership is true when a rule names a membership.* action class.
+// A wildcard rule does not count.
+func (p *GovernancePolicy) CoversMembership() bool {
+	for _, rule := range p.Rules {
+		if namesMembershipClass(rule) {
+			return true
+		}
+	}
+	return false
+}
+
+func clauseRoles(rules []SigningRule) []string {
+	var out []string
+	for _, rule := range rules {
+		for _, clause := range rule.AnyOf {
+			for _, requirement := range clause.Requirements {
+				out = append(out, requirement.Role)
+			}
+		}
+	}
+	return out
+}
+
+// ModeratorRoleIDs: every role other than ownerRoleID that a rule for
+// membership.* requires, sorted.
+func (p *GovernancePolicy) ModeratorRoleIDs() []string {
+	var rules []SigningRule
+	for _, rule := range p.Rules {
+		if namesMembershipClass(rule) {
+			rules = append(rules, rule)
+		}
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, role := range clauseRoles(rules) {
+		if role != p.OwnerRoleID && !seen[role] {
+			seen[role] = true
+			out = append(out, role)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Moderators are the members holding a moderator role.
+func (p *GovernancePolicy) Moderators() []IdentityPublicKeyDescriptor {
+	moderatorRoles := p.ModeratorRoleIDs()
+	var out []IdentityPublicKeyDescriptor
+	for _, member := range p.Members {
+		for _, role := range member.Roles {
+			if contains(moderatorRoles, role) {
+				out = append(out, member.Identity)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// GovernancePolicyValidationError case names (the org.policy-validate.* verdicts).
+const (
+	PolicyInvalidRoleID                       = "invalidRoleID"
+	PolicyOwnerRoleNotHeld                    = "ownerRoleNotHeld"
+	PolicyInvalidRuleID                       = "invalidRuleID"
+	PolicyDuplicateRuleID                     = "duplicateRuleID"
+	PolicyAmendmentRuleMissing                = "amendmentRuleMissing"
+	PolicyOwnerRoleNotRequiredByAmendmentRule = "ownerRoleNotRequiredByAmendmentRule"
+	PolicyMemberRoleMissing                   = "memberRoleMissing"
+	PolicyMemberRoleIsOwnerRole               = "memberRoleIsOwnerRole"
+	PolicyMemberRoleApproves                  = "memberRoleApproves"
+)
+
+// Validate is GovernancePolicy.validate: fails closed on a policy that does
+// not say, in ids of the right format, who owns the group and which role a
+// member holds. The checks run in Swift's order.
+func (p *GovernancePolicy) Validate() error {
+	for _, member := range p.Members {
+		for _, role := range member.Roles {
+			if !IsValidGroupIdentifier(role) {
+				return fail(PolicyInvalidRoleID, role)
+			}
+		}
+	}
+	counted := clauseRoles(p.Rules)
+	for _, role := range counted {
+		if !IsValidGroupIdentifier(role) {
+			return fail(PolicyInvalidRoleID, role)
+		}
+	}
+	if !IsValidGroupIdentifier(p.OwnerRoleID) {
+		return fail(PolicyInvalidRoleID, p.OwnerRoleID)
+	}
+	ruleIDs := map[string]bool{}
+	for _, rule := range p.Rules {
+		if !IsValidGroupIdentifier(rule.RuleID) {
+			return fail(PolicyInvalidRuleID, rule.RuleID)
+		}
+		if ruleIDs[rule.RuleID] {
+			return fail(PolicyDuplicateRuleID, rule.RuleID)
+		}
+		ruleIDs[rule.RuleID] = true
+	}
+	held := false
+	for _, member := range p.Members {
+		if contains(member.Roles, p.OwnerRoleID) {
+			held = true
+			break
+		}
+	}
+	if !held {
+		return fail(PolicyOwnerRoleNotHeld)
+	}
+	amendment := p.Rule(p.AmendmentRuleID)
+	if amendment == nil {
+		return fail(PolicyAmendmentRuleMissing)
+	}
+	if !contains(clauseRoles([]SigningRule{*amendment}), p.OwnerRoleID) {
+		return fail(PolicyOwnerRoleNotRequiredByAmendmentRule)
+	}
+	if p.MemberRoleID == nil {
+		if p.CoversMembership() {
+			return fail(PolicyMemberRoleMissing)
+		}
+		return nil
+	}
+	member := *p.MemberRoleID
+	if !IsValidGroupIdentifier(member) {
+		return fail(PolicyInvalidRoleID, member)
+	}
+	if member == p.OwnerRoleID {
+		return fail(PolicyMemberRoleIsOwnerRole)
+	}
+	if contains(counted, member) {
+		return fail(PolicyMemberRoleApproves)
+	}
+	return nil
+}
+
+// SoleProprietorshipRuleID is the one rule of SoleProprietorship.
+const SoleProprietorshipRuleID = "n4tdhqbhkxc3"
+
+// SoleProprietorship is GovernancePolicy.soleProprietorship: the owner alone binds.
+func SoleProprietorship(policyID string, owner IdentityPublicKeyDescriptor, ownerRoleID, validFrom string) (*GovernancePolicy, error) {
+	policy := &GovernancePolicy{
+		PolicyID: policyID, Version: 1,
+		Members: []OrganizationMember{{Identity: owner, Roles: []string{ownerRoleID}, ValidFrom: validFrom}},
+		Rules: []SigningRule{{RuleID: SoleProprietorshipRuleID, AnyOf: []ApprovalClause{{Requirements: []RoleCount{{ownerRoleID, 1}}, DistinctPersons: true}},
+			ActionClasses: []string{ActionWildcard}, ExcludedActions: []string{}}},
+		AmendmentRuleID: SoleProprietorshipRuleID, OwnerRoleID: ownerRoleID, Evidence: []PolicyEvidenceReference{}, ValidFrom: validFrom,
+	}
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	return policy, nil
 }
 
 func hashOf(model Model) ([]byte, error) {
@@ -231,101 +455,147 @@ type OwnershipAgreement struct {
 	Governance OwnerQuorum
 }
 
+// purpose://candidate.informasjonssystemer-gruppeentitet.quorum-per-access
+//
+// Rule and template ids mean nothing (GroupIdentifier). They only point at a
+// rule (amendmentRuleID) or record which template built a policy. What a
+// rule requires is read from its action classes and role counts. These are
+// OwnershipAgreement's fixed ids in Swift, copied as they are.
+const (
+	// AgreementRolesRuleID is OwnershipAgreement.rolesRuleID (role.*).
+	AgreementRolesRuleID = "zjvs21ajbrx8"
+	// AgreementGovernanceRuleID is OwnershipAgreement.governanceRuleID
+	// (policy.amend), the policy's amendmentRuleID.
+	AgreementGovernanceRuleID = "irp22kteeet5"
+	// AgreementMembershipRuleID is OwnershipAgreement.membershipRuleID
+	// (membership.*), only in a policy that admits members.
+	AgreementMembershipRuleID = "4ctzes9n47n8"
+)
+
 var (
 	QuorumOne              = OwnerQuorum{Kind: "one"}
 	QuorumAll              = OwnerQuorum{Kind: "all"}
-	RolesOneGovernanceAll  = OwnershipAgreement{"roles-one-governance-all", QuorumOne, QuorumAll}
-	AllTwo                 = OwnershipAgreement{"all-two", QuorumAtLeast(2), QuorumAtLeast(2)}
-	OneAlone               = OwnershipAgreement{"one-alone", QuorumOne, QuorumOne}
-	TwoOfThree             = OwnershipAgreement{"two-of-three", QuorumAtLeast(2), QuorumAtLeast(2)}
+	RolesOneGovernanceAll  = OwnershipAgreement{"t5mldasy6an7", QuorumOne, QuorumAll}
+	AllTwo                 = OwnershipAgreement{"u0g9tw6zabro", QuorumAtLeast(2), QuorumAtLeast(2)}
+	OneAlone               = OwnershipAgreement{"1h147n3qo0gx", QuorumOne, QuorumOne}
+	TwoOfThree             = OwnershipAgreement{"zvwnkzsnj4e7", QuorumAtLeast(2), QuorumAtLeast(2)}
 	OwnershipAgreementList = []OwnershipAgreement{RolesOneGovernanceAll, AllTwo, OneAlone, TwoOfThree}
 )
 
 func QuorumAtLeast(minimum int) OwnerQuorum { return OwnerQuorum{Kind: "atLeast", Minimum: minimum} }
 
-// SigningRules are the two rules the agreement stands for.
-func (a OwnershipAgreement) SigningRules(ownerCount int) ([]SigningRule, error) {
-	return a.SigningRulesAdmittingMembers(ownerCount, false)
-}
-
-// SigningRulesAdmittingMembers adds, with admitsMembers, the rule that lets
-// one moderator or the owners by the roles quorum admit and revoke members.
-// Without it the rules, and so the policy hash, are as before membership.
-func (a OwnershipAgreement) SigningRulesAdmittingMembers(ownerCount int, admitsMembers bool) ([]SigningRule, error) {
+// SigningRules are the rules the agreement stands for, for ownerCount owners
+// holding ownerRoleID. With a moderatorRoleID a third rule lets one
+// moderator, or the owners by the roles quorum, admit and revoke members.
+// The role ids are the caller's: no template knows a role by its word.
+func (a OwnershipAgreement) SigningRules(ownerCount int, ownerRoleID string, moderatorRoleID *string) ([]SigningRule, error) {
 	roles := a.Roles.Required(ownerCount)
 	if roles < 0 {
-		return nil, fail("quorumCannotBeMet", RolesRuleID)
+		return nil, fail("quorumCannotBeMet", AgreementRolesRuleID)
 	}
 	governance := a.Governance.Required(ownerCount)
 	if governance < 0 {
-		return nil, fail("quorumCannotBeMet", GovernanceRuleID)
+		return nil, fail("quorumCannotBeMet", AgreementGovernanceRuleID)
 	}
 	rules := []SigningRule{
-		{RuleID: RolesRuleID, AnyOf: []ApprovalClause{{Requirements: []RoleCount{{RoleOwner, int64(roles)}}, DistinctPersons: true}},
+		{RuleID: AgreementRolesRuleID, AnyOf: []ApprovalClause{{Requirements: []RoleCount{{ownerRoleID, int64(roles)}}, DistinctPersons: true}},
 			ActionClasses: append([]string{}, RoleActions...), ExcludedActions: []string{}},
-		{RuleID: GovernanceRuleID, AnyOf: []ApprovalClause{{Requirements: []RoleCount{{RoleOwner, int64(governance)}}, DistinctPersons: true}},
+		{RuleID: AgreementGovernanceRuleID, AnyOf: []ApprovalClause{{Requirements: []RoleCount{{ownerRoleID, int64(governance)}}, DistinctPersons: true}},
 			ActionClasses: []string{ActionPolicyAmend}, ExcludedActions: []string{}},
 	}
-	if admitsMembers {
-		rules = append(rules, SigningRule{RuleID: MembershipRuleID, AnyOf: []ApprovalClause{
-			{Requirements: []RoleCount{{RoleModerator, 1}}, DistinctPersons: true},
-			{Requirements: []RoleCount{{RoleOwner, int64(roles)}}, DistinctPersons: true},
+	if moderatorRoleID != nil {
+		rules = append(rules, SigningRule{RuleID: AgreementMembershipRuleID, AnyOf: []ApprovalClause{
+			{Requirements: []RoleCount{{*moderatorRoleID, 1}}, DistinctPersons: true},
+			{Requirements: []RoleCount{{ownerRoleID, int64(roles)}}, DistinctPersons: true},
 		}, ActionClasses: append([]string{}, MembershipActions...), ExcludedActions: []string{}})
 	}
 	return rules, nil
 }
 
-// OwnerGroupPolicy is GovernancePolicy.ownerGroup.
-func OwnerGroupPolicy(policyID string, version int64, previous []byte, owners []IdentityPublicKeyDescriptor,
-	agreement OwnershipAgreement, validFrom string) (*GovernancePolicy, error) {
-	return OwnerGroupPolicyWithModerators(policyID, version, previous, owners, nil, false, agreement, validFrom)
+// OwnerGroup is what GovernancePolicy.ownerGroup takes. The role ids come
+// from the caller (the definition or the catalogue). A group that admits
+// members (AdmitsMembers, or any moderator) needs ModeratorRoleID and
+// MemberRoleID.
+type OwnerGroup struct {
+	PolicyID           string
+	Version            int64
+	PreviousPolicyHash []byte
+	Owners             []IdentityPublicKeyDescriptor
+	Agreement          OwnershipAgreement
+	OwnerRoleID        string
+	ModeratorRoleID    *string
+	MemberRoleID       *string
+	ValidFrom          string
+	Moderators         []IdentityPublicKeyDescriptor
+	AdmitsMembers      bool
+	// Evidence is added after the template's own evidence.
+	Evidence []PolicyEvidenceReference
 }
 
-// OwnerGroupPolicyWithModerators is GovernancePolicy.ownerGroup with
-// moderators and admitsMembers. An owner who is also a moderator is one
-// member with both roles. Any moderator implies admitsMembers.
-func OwnerGroupPolicyWithModerators(policyID string, version int64, previous []byte, owners, moderators []IdentityPublicKeyDescriptor,
-	admitsMembers bool, agreement OwnershipAgreement, validFrom string) (*GovernancePolicy, error) {
-	if len(owners) == 0 {
+// Policy is GovernancePolicy.ownerGroup. An owner who is also a moderator is
+// one member with both roles. The policy is validated; a refusal is
+// invalidPolicy with the validation case as detail.
+func (g OwnerGroup) Policy() (*GovernancePolicy, error) {
+	if len(g.Owners) == 0 {
 		return nil, fail("noOwners")
 	}
+	version := g.Version
+	if version == 0 {
+		version = 1
+	}
 	seen := map[string]bool{}
-	for _, owner := range owners {
+	for _, owner := range g.Owners {
 		if seen[owner.UUID] {
 			return nil, fail("duplicateOwner", owner.UUID)
 		}
 		seen[owner.UUID] = true
 	}
 	moderatorIDs := map[string]bool{}
-	for _, moderator := range moderators {
+	for _, moderator := range g.Moderators {
 		if moderatorIDs[moderator.UUID] {
 			return nil, fail("duplicateModerator", moderator.UUID)
 		}
 		moderatorIDs[moderator.UUID] = true
 	}
-	members := make([]OrganizationMember, 0, len(owners)+len(moderators))
-	for _, owner := range owners {
-		roles := []string{RoleOwner}
-		if moderatorIDs[owner.UUID] {
-			roles = append(roles, RoleModerator)
+	var moderatorRole, memberRole *string
+	if g.AdmitsMembers || len(g.Moderators) > 0 {
+		if g.ModeratorRoleID == nil || g.MemberRoleID == nil {
+			return nil, fail("membershipRolesMissing")
 		}
-		members = append(members, OrganizationMember{Identity: owner, Roles: roles, ValidFrom: validFrom})
+		if *g.ModeratorRoleID == g.OwnerRoleID {
+			return nil, fail("moderatorRoleIsOwnerRole")
+		}
+		moderatorRole, memberRole = g.ModeratorRoleID, g.MemberRoleID
 	}
-	for _, moderator := range moderators {
-		if !seen[moderator.UUID] {
-			members = append(members, OrganizationMember{Identity: moderator, Roles: []string{RoleModerator}, ValidFrom: validFrom})
+	members := make([]OrganizationMember, 0, len(g.Owners)+len(g.Moderators))
+	for _, owner := range g.Owners {
+		roles := []string{g.OwnerRoleID}
+		if moderatorRole != nil && moderatorIDs[owner.UUID] {
+			roles = append(roles, *moderatorRole)
+		}
+		members = append(members, OrganizationMember{Identity: owner, Roles: roles, ValidFrom: g.ValidFrom})
+	}
+	if moderatorRole != nil {
+		for _, moderator := range g.Moderators {
+			if !seen[moderator.UUID] {
+				members = append(members, OrganizationMember{Identity: moderator, Roles: []string{*moderatorRole}, ValidFrom: g.ValidFrom})
+			}
 		}
 	}
-	rules, err := agreement.SigningRulesAdmittingMembers(len(owners), admitsMembers || len(moderators) > 0)
+	rules, err := g.Agreement.SigningRules(len(g.Owners), g.OwnerRoleID, moderatorRole)
 	if err != nil {
 		return nil, err
 	}
-	return &GovernancePolicy{
-		PolicyID: policyID, Version: version, PreviousPolicyHash: previous, Members: members, Rules: rules,
-		AmendmentRuleID: GovernanceRuleID,
-		Evidence:        []PolicyEvidenceReference{{Kind: AgreementEvidenceKind, Reference: agreement.TemplateID}},
-		ValidFrom:       validFrom,
-	}, nil
+	policy := &GovernancePolicy{
+		PolicyID: g.PolicyID, Version: version, PreviousPolicyHash: g.PreviousPolicyHash, Members: members, Rules: rules,
+		AmendmentRuleID: AgreementGovernanceRuleID, OwnerRoleID: g.OwnerRoleID, MemberRoleID: memberRole,
+		Evidence:  append([]PolicyEvidenceReference{{Kind: AgreementEvidenceKind, Reference: g.Agreement.TemplateID}}, g.Evidence...),
+		ValidFrom: g.ValidFrom,
+	}
+	if err := policy.Validate(); err != nil {
+		return nil, fail("invalidPolicy", VerdictOf(err))
+	}
+	return policy, nil
 }
 
 // ---- Proposals and approvals ------------------------------------------------------
@@ -368,14 +638,14 @@ func (a *OrganizationApproval) SignatureIsValid() bool {
 	return err == nil && VerifySignature(a.Signature, payload, a.Approver)
 }
 
-// SignApproval approves proposal as approver with the owner role.
-func SignApproval(proposal *OrganizationActionProposal, approver IdentityPublicKeyDescriptor,
+// SignApproval approves proposal as approver, holding role (a role id of the policy).
+func SignApproval(proposal *OrganizationActionProposal, approver IdentityPublicKeyDescriptor, role string,
 	sign func([]byte) ([]byte, error), approvedAt string) (*OrganizationApproval, error) {
 	hash, err := proposal.ProposalHash()
 	if err != nil {
 		return nil, err
 	}
-	approval := &OrganizationApproval{Version: 1, ProposalHash: hash, Approver: approver, Role: RoleOwner, Decision: "approve", ApprovedAt: approvedAt}
+	approval := &OrganizationApproval{Version: 1, ProposalHash: hash, Approver: approver, Role: role, Decision: "approve", ApprovedAt: approvedAt}
 	payload, err := SignedBytes(approval)
 	if err != nil {
 		return nil, err
@@ -418,9 +688,38 @@ type validApproval struct {
 	approval OrganizationApproval
 }
 
-// Evaluate is GovernancePolicyEvaluator.evaluate. Nonce replay and fresh-auth
-// evidence verification belong to the vault, not here.
+// Evaluate is GovernancePolicyEvaluator.evaluate: every rule covering the
+// action is a candidate. Nonce replay and fresh-auth evidence verification
+// belong to the vault, not here.
 func Evaluate(policy *GovernancePolicy, bundle *ApprovalBundle, now time.Time) (*GovernanceEvaluation, error) {
+	return evaluateAmong(policy, bundle, now, policy.Rules)
+}
+
+// EvaluateUnderRule is GovernancePolicyEvaluator.evaluate(underRule:): the
+// same checks with ruleID as the only candidate rule. A policy amendment
+// binds only under the rule amendmentRuleID names, however many other rules
+// also cover policy.amend.
+// purpose://candidate.informasjonssystemer-gruppeentitet.quorum-per-access
+func EvaluateUnderRule(policy *GovernancePolicy, bundle *ApprovalBundle, ruleID string, now time.Time) (*GovernanceEvaluation, error) {
+	var rules []SigningRule
+	for _, rule := range policy.Rules {
+		if rule.RuleID == ruleID {
+			rules = append(rules, rule)
+		}
+	}
+	return evaluateAmong(policy, bundle, now, rules)
+}
+
+// Decide is GovernancePolicyEvaluator.decide: a policy.amend under the
+// policy's amendmentRuleID, any other action under every rule covering it.
+func Decide(policy *GovernancePolicy, bundle *ApprovalBundle, now time.Time) (*GovernanceEvaluation, error) {
+	if bundle.Proposal.ActionClass == ActionPolicyAmend {
+		return EvaluateUnderRule(policy, bundle, policy.AmendmentRuleID, now)
+	}
+	return Evaluate(policy, bundle, now)
+}
+
+func evaluateAmong(policy *GovernancePolicy, bundle *ApprovalBundle, now time.Time, rules []SigningRule) (*GovernanceEvaluation, error) {
 	proposal := &bundle.Proposal
 	policyHash, err := policy.PolicyHash()
 	if err != nil {
@@ -496,8 +795,8 @@ func Evaluate(policy *GovernancePolicy, bundle *ApprovalBundle, now time.Time) (
 	}
 
 	var candidates []SigningRule
-	for _, rule := range policy.Rules {
-		if contains(rule.ActionClasses, proposal.ActionClass) || contains(rule.ActionClasses, ActionWildcard) {
+	for _, rule := range rules {
+		if Covers(rule, proposal.ActionClass) {
 			candidates = append(candidates, rule)
 		}
 	}
@@ -613,9 +912,10 @@ func satisfiers(clause ApprovalClause, rolesByPerson map[string]map[string]bool)
 	return out, true
 }
 
-// BundleVerdict is "met:<rule>:<clause>" or the refusal's Swift case name.
+// BundleVerdict is "met:<rule>:<clause>" or the refusal's Swift case name,
+// for the decision every runtime takes (Decide).
 func BundleVerdict(policy *GovernancePolicy, bundle *ApprovalBundle, now time.Time) string {
-	evaluation, err := Evaluate(policy, bundle, now)
+	evaluation, err := Decide(policy, bundle, now)
 	if err != nil {
 		return VerdictOf(err)
 	}
@@ -688,6 +988,9 @@ func (s *OrganizationGenesisSeal) Verify(initial *GovernancePolicy) error {
 	if !bytes.Equal(hash, s.InitialPolicyHash) {
 		return fail("policyHashMismatch")
 	}
+	if err := initial.Validate(); err != nil {
+		return fail("invalidPolicy", VerdictOf(err))
+	}
 	owners := initial.Owners()
 	for _, founder := range s.Founders {
 		if !containsDescriptor(owners, founder) {
@@ -726,13 +1029,6 @@ func (s *OrganizationGenesisSeal) Verify(initial *GovernancePolicy) error {
 	return nil
 }
 
-func ownerName(owner IdentityPublicKeyDescriptor) string {
-	if owner.DisplayName != nil {
-		return *owner.DisplayName
-	}
-	return owner.UUID
-}
-
 func agreementOf(policy *GovernancePolicy) *string {
 	for _, evidence := range policy.Evidence {
 		if evidence.Kind == AgreementEvidenceKind {
@@ -743,38 +1039,207 @@ func agreementOf(policy *GovernancePolicy) *string {
 	return nil
 }
 
-// AmendmentSummary is GovernancePolicyAmendment.summary: plain Norwegian, from the policies only.
+// AmendmentSummary is GovernancePolicyAmendment.summary: a language-neutral
+// code (SummaryPolicyAmend) that names every change, built from the two
+// policies only. Arguments, each present only when something changed
+// (except the versions): from, to; granted and withdrawn ("<roleID> <uuid>"
+// sorted); membersChanged (uuids whose terms change while their roles do
+// not); membershipRule (added, removed, changed); actions (every action
+// class whose rules change); amendmentRuleID, ownerRoleID, memberRoleID (""
+// when removed); template; rolesAdded, rolesRemoved.
 func AmendmentSummary(current, next *GovernancePolicy) string {
-	before, after := map[string]bool{}, map[string]bool{}
-	for _, owner := range current.Owners() {
-		before[owner.UUID] = true
+	args := map[string]SummaryArgument{
+		"from": SummaryText(fmt.Sprint(current.Version)),
+		"to":   SummaryText(fmt.Sprint(next.Version)),
 	}
-	for _, owner := range next.Owners() {
-		after[owner.UUID] = true
+	put := func(name string, set map[string]bool) {
+		if len(set) == 0 {
+			return
+		}
+		list := make([]string, 0, len(set))
+		for item := range set {
+			list = append(list, item)
+		}
+		sort.Strings(list)
+		args[name] = SummaryList(list)
 	}
-	var added, removed []string
-	for _, owner := range next.Owners() {
-		if !before[owner.UUID] {
-			added = append(added, ownerName(owner))
+	grants := func(policy *GovernancePolicy) map[string]bool {
+		out := map[string]bool{}
+		for _, member := range policy.Members {
+			for _, role := range member.Roles {
+				out[role+" "+member.Identity.UUID] = true
+			}
+		}
+		return out
+	}
+	minus := func(a, b map[string]bool) map[string]bool {
+		out := map[string]bool{}
+		for item := range a {
+			if !b[item] {
+				out[item] = true
+			}
+		}
+		return out
+	}
+	before, after := grants(current), grants(next)
+	put("granted", minus(after, before))
+	put("withdrawn", minus(before, after))
+
+	currentMembers := map[string]OrganizationMember{}
+	for _, member := range current.Members {
+		if _, seen := currentMembers[member.Identity.UUID]; !seen {
+			currentMembers[member.Identity.UUID] = member
 		}
 	}
-	for _, owner := range current.Owners() {
-		if !after[owner.UUID] {
-			removed = append(removed, ownerName(owner))
+	changed := map[string]bool{}
+	for _, member := range next.Members {
+		old, ok := currentMembers[member.Identity.UUID]
+		if !ok || !sameStringSet(old.Roles, member.Roles) {
+			continue
+		}
+		if !sameModel(&old, &member) {
+			changed[member.Identity.UUID] = true
 		}
 	}
-	parts := []string{fmt.Sprintf("Policy v%d → v%d.", current.Version, next.Version)}
-	if len(added) > 0 {
-		parts = append(parts, "Ny eier: "+strings.Join(added, ", ")+".")
+	put("membersChanged", changed)
+
+	membershipRules := func(policy *GovernancePolicy) []SigningRule {
+		var out []SigningRule
+		for _, rule := range policy.Rules {
+			if namesMembershipClass(rule) {
+				out = append(out, rule)
+			}
+		}
+		return out
 	}
-	if len(removed) > 0 {
-		parts = append(parts, "Fjernet eier: "+strings.Join(removed, ", ")+".")
+	membershipBefore, membershipAfter := membershipRules(current), membershipRules(next)
+	switch {
+	case len(membershipBefore) == 0 && len(membershipAfter) > 0:
+		args["membershipRule"] = SummaryText("added")
+	case len(membershipBefore) > 0 && len(membershipAfter) == 0:
+		args["membershipRule"] = SummaryText("removed")
+	case !sameRules(membershipBefore, membershipAfter):
+		args["membershipRule"] = SummaryText("changed")
+	}
+
+	// A rule changes when it is added, removed or differs under its id.
+	rulesBy := func(policy *GovernancePolicy) map[string]*SigningRule {
+		out := map[string]*SigningRule{}
+		for i := range policy.Rules {
+			if _, seen := out[policy.Rules[i].RuleID]; !seen {
+				out[policy.Rules[i].RuleID] = &policy.Rules[i]
+			}
+		}
+		return out
+	}
+	rulesBefore, rulesAfter := rulesBy(current), rulesBy(next)
+	actions := map[string]bool{}
+	ids := map[string]bool{}
+	for id := range rulesBefore {
+		ids[id] = true
+	}
+	for id := range rulesAfter {
+		ids[id] = true
+	}
+	for id := range ids {
+		left, right := rulesBefore[id], rulesAfter[id]
+		if left != nil && right != nil && sameModel(left, right) {
+			continue
+		}
+		for _, rule := range []*SigningRule{left, right} {
+			if rule != nil {
+				for _, class := range rule.ActionClasses {
+					actions[class] = true
+				}
+			}
+		}
+	}
+	put("actions", actions)
+
+	if next.AmendmentRuleID != current.AmendmentRuleID {
+		args["amendmentRuleID"] = SummaryText(next.AmendmentRuleID)
+	}
+	if next.OwnerRoleID != current.OwnerRoleID {
+		args["ownerRoleID"] = SummaryText(next.OwnerRoleID)
+	}
+	if !sameOptionalString(next.MemberRoleID, current.MemberRoleID) {
+		member := ""
+		if next.MemberRoleID != nil {
+			member = *next.MemberRoleID
+		}
+		args["memberRoleID"] = SummaryText(member)
 	}
 	agreementBefore, agreementAfter := agreementOf(current), agreementOf(next)
 	if agreementAfter != nil && (agreementBefore == nil || *agreementBefore != *agreementAfter) {
-		parts = append(parts, "Eierskapsavtale: "+*agreementAfter+".")
+		args["template"] = SummaryText(*agreementAfter)
 	}
-	return strings.Join(parts, " ")
+	put("rolesAdded", minus(next.roleIDs(), current.roleIDs()))
+	put("rolesRemoved", minus(current.roleIDs(), next.roleIDs()))
+	return OrganizationSummary{Code: SummaryPolicyAmend, Args: args}.Encoded()
+}
+
+// roleIDs is every role id the policy names: held by a member, counted by a
+// rule, or named as owner or member role.
+func (p *GovernancePolicy) roleIDs() map[string]bool {
+	out := map[string]bool{p.OwnerRoleID: true}
+	for _, member := range p.Members {
+		for _, role := range member.Roles {
+			out[role] = true
+		}
+	}
+	for _, role := range clauseRoles(p.Rules) {
+		out[role] = true
+	}
+	if p.MemberRoleID != nil {
+		out[*p.MemberRoleID] = true
+	}
+	return out
+}
+
+func sameStringSet(a, b []string) bool {
+	left, right := map[string]bool{}, map[string]bool{}
+	for _, item := range a {
+		left[item] = true
+	}
+	for _, item := range b {
+		right[item] = true
+	}
+	if len(left) != len(right) {
+		return false
+	}
+	for item := range left {
+		if !right[item] {
+			return false
+		}
+	}
+	return true
+}
+
+func sameOptionalString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// sameModel compares two values as Swift's Equatable does: field by field,
+// which for these wire types is the same as equal wire JSON.
+func sameModel(a, b any) bool {
+	left, errA := EncodedJSON(a)
+	right, errB := EncodedJSON(b)
+	return errA == nil && errB == nil && bytes.Equal(left, right)
+}
+
+func sameRules(a, b []SigningRule) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !sameModel(&a[i], &b[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // AmendmentProposal is GovernancePolicyAmendment.proposal(replacing:with:...).
@@ -844,10 +1309,17 @@ func VerifyAmendment(current, next *GovernancePolicy, bundle *ApprovalBundle, an
 	if !bytes.Equal(proposal.PayloadHash, nextHash) {
 		return fail("payloadIsNotTheNewPolicy")
 	}
-	evaluation, err := Evaluate(current, bundle, decisionTime(bundle))
+	if err := next.Validate(); err != nil {
+		return fail("invalidPolicy", VerdictOf(err))
+	}
+	// Evaluated at the newest approval, and only under the rule
+	// amendmentRuleID names: another rule that also covers policy.amend
+	// neither adopts a version nor hides the one that does.
+	evaluation, err := EvaluateUnderRule(current, bundle, current.AmendmentRuleID, decisionTime(bundle))
 	if err != nil {
 		return fail("approvalsRefused", VerdictOf(err))
 	}
+	// Holds by construction; kept so a change to the evaluator fails closed.
 	if evaluation.RuleID != current.AmendmentRuleID {
 		return fail("amendmentRuleNotUsed", evaluation.RuleID)
 	}
@@ -856,25 +1328,17 @@ func VerifyAmendment(current, next *GovernancePolicy, bundle *ApprovalBundle, an
 
 // ---- Role credentials and status lists ------------------------------------------------
 
-// UnsignedRoleCredential is OrganizationRoleCredential.unsigned: what the owners approve.
+// UnsignedRoleCredential is OrganizationRoleCredential.unsigned: what the
+// owners approve. memberRoleID is the policy's: a credential carries
+// admittedVia (non-empty) exactly when its role is that id. Without a member
+// role nothing can carry admittedVia.
 func UnsignedRoleCredential(anchorID, credentialType string, custodian, subject IdentityPublicKeyDescriptor,
-	role string, cohort *string, validUntil string, policyHash []byte, issuedAt time.Time, claimUUID string) (*VCClaim, error) {
-	return unsignedRoleCredential(anchorID, credentialType, custodian, subject, role, cohort, validUntil, policyHash, issuedAt, claimUUID, "")
-}
-
-// UnsignedMembershipCredential is OrganizationRoleCredential.unsigned with
-// role "member" and admittedVia (AdmittedByModerator or AdmittedByNationalIDNorway).
-func UnsignedMembershipCredential(anchorID, credentialType string, custodian, subject IdentityPublicKeyDescriptor,
-	admittedVia string, validUntil string, policyHash []byte, issuedAt time.Time, claimUUID string) (*VCClaim, error) {
-	if _, known := AdmissionRoutes[admittedVia]; !known {
+	role string, cohort *string, validUntil string, policyHash []byte, issuedAt time.Time, claimUUID string,
+	memberRoleID *string, admittedVia string) (*VCClaim, error) {
+	if admittedVia != "" && !contains(AdmissionRoutes, admittedVia) {
 		return nil, fail("unknownAdmissionRoute", admittedVia)
 	}
-	return unsignedRoleCredential(anchorID, credentialType, custodian, subject, RoleMember, nil, validUntil, policyHash, issuedAt, claimUUID, admittedVia)
-}
-
-func unsignedRoleCredential(anchorID, credentialType string, custodian, subject IdentityPublicKeyDescriptor,
-	role string, cohort *string, validUntil string, policyHash []byte, issuedAt time.Time, claimUUID, admittedVia string) (*VCClaim, error) {
-	if (role == RoleMember) != (admittedVia != "") {
+	if (memberRoleID != nil && role == *memberRoleID) != (admittedVia != "") {
 		return nil, fail("admittedViaOnlyOnMembership")
 	}
 	issuerDID, err := DIDKey(custodian)
@@ -919,7 +1383,9 @@ func RolePayloadHash(claim *VCClaim) ([]byte, error) {
 	return SHA256(data), nil
 }
 
-// RoleSummary is OrganizationRoleCredential.summary: what the owner is shown.
+// RoleSummary is OrganizationRoleCredential.summary: what the owner
+// approves, derived only from the credential, as a language-neutral code
+// (SummaryRoleIssue) with its ids. A missing field is "?".
 func RoleSummary(claim *VCClaim, displayName string) string {
 	subject, _ := claim.subjectObject()
 	text := func(key string) (string, bool) {
@@ -932,17 +1398,33 @@ func RoleSummary(claim *VCClaim, displayName string) string {
 		}
 		return "?"
 	}
-	out := fmt.Sprintf("%s gir rollen «%s» til %s", displayName, orUnknown(roleFieldRole), orUnknown("id"))
+	args := map[string]SummaryArgument{
+		"group":      SummaryText(displayName),
+		"holder":     SummaryText(orUnknown("id")),
+		"role":       SummaryText(orUnknown(roleFieldRole)),
+		"validUntil": SummaryText(orUnknown(roleFieldValidUntil)),
+	}
 	if cohort, ok := text(roleFieldCohort); ok {
-		out += " i kullet " + cohort
+		args["cohort"] = SummaryText(cohort)
 	}
 	if via, ok := text(RoleFieldAdmittedVia); ok {
-		if shown, known := AdmissionRoutes[via]; known {
-			via = shown
-		}
-		out += " (" + via + ")"
+		args["admittedVia"] = SummaryText(via)
 	}
-	return out + ", gyldig til " + orUnknown(roleFieldValidUntil) + "."
+	return OrganizationSummary{Code: SummaryRoleIssue, Args: args}.Encoded()
+}
+
+// RoleOf is the role a credential carries, if any.
+func RoleOf(claim *VCClaim) (string, bool) {
+	subject, _ := claim.subjectObject()
+	role, ok := subject[roleFieldRole].(string)
+	return role, ok
+}
+
+// IsMembership is OrganizationRoleCredential.isMembership: the credential's
+// role is the policy's memberRoleID. False when the policy names none.
+func IsMembership(claim *VCClaim, memberRoleID *string) bool {
+	role, ok := RoleOf(claim)
+	return ok && memberRoleID != nil && role == *memberRoleID
 }
 
 func descriptorFromDID(did string) (IdentityPublicKeyDescriptor, bool) {
@@ -1011,10 +1493,17 @@ func (l *OrganizationRoleStatusList) SignatureIsValid() bool {
 	return err == nil && VerifySignature(l.Signature, payload, descriptor)
 }
 
+// Summary is what the owners approve when a revocation is proposed: a
+// language-neutral code (SummaryRoleRevoke) with the ids it revokes.
 func (l *OrganizationRoleStatusList) Summary(displayName string, newlyRevoked []string) string {
 	sorted := append([]string{}, newlyRevoked...)
 	sort.Strings(sorted)
-	return fmt.Sprintf("%s trekker tilbake %d rolle(r): %s. Statusliste nr. %d.", displayName, len(sorted), strings.Join(sorted, ", "), l.Sequence)
+	return OrganizationSummary{Code: SummaryRoleRevoke, Args: map[string]SummaryArgument{
+		"group":       SummaryText(displayName),
+		"count":       SummaryText(fmt.Sprint(len(sorted))),
+		"credentials": SummaryList(sorted),
+		"sequence":    SummaryText(fmt.Sprint(l.Sequence)),
+	}}.Encoded()
 }
 
 func sameStatusList(a, b *OrganizationRoleStatusList) bool {
