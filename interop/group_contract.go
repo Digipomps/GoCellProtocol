@@ -206,6 +206,9 @@ func GroupContractObject(tableDigest string) map[string]any {
 		if code == GroupMessageValidUntilHint {
 			entry["unwordedIsLowercased"] = GroupMessageDateFormat
 		}
+		if wider := GroupMessageUnwordedFallsBackTo(code); wider != "" {
+			entry["unwordedFallsBackTo"] = wider
+		}
 		messageCodes[code] = entry
 	}
 	ranges := make([]any, len(GroupInvisibleRanges))

@@ -83,6 +83,7 @@ var groupMessagePlaceholders = map[string][]string{
 	"identity.short":                      {"suffix"},
 	"proposal.title.policy-amend-version": {"version"},
 	"proposal.rule":                       {"rule", "requires", "approved"},
+	"proposal.rule.none-approved":         {"rule", "requires"},
 	"journal.created":                     {"summary"},
 	"journal.expired":                     {"summary"},
 	"journal.failed":                      {"summary"},
@@ -106,20 +107,38 @@ func GroupMessagePlaceholders(code string) []string {
 }
 
 // GroupMessageRequiredPlaceholders is every placeholder, except the group's
-// own name in the two previews and the two surface titles.
+// own name in the two previews and the two surface titles, and the action
+// class's name on a proposal's rule line, which stands under its title.
 func GroupMessageRequiredPlaceholders(code string) []string {
 	all := GroupMessagePlaceholders(code)
+	optional := ""
 	switch code {
 	case "new-role.preview", "new-role.preview-cohort", "owner.title", "new-role.title":
-		out := all[:0:0]
-		for _, name := range all {
-			if name != "group" {
-				out = append(out, name)
-			}
-		}
-		return out
+		optional = "group"
+	case "proposal.rule", "proposal.rule.none-approved":
+		optional = "rule"
+	default:
+		return all
 	}
-	return all
+	out := all[:0:0]
+	for _, name := range all {
+		if name != optional {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// GroupMessageUnwordedFallsBackTo is the code whose words a group's table
+// uses for code when it words that and not code, or "".
+func GroupMessageUnwordedFallsBackTo(code string) string {
+	switch code {
+	case "requires.all-only-you":
+		return "requires.all"
+	case "proposal.rule.none-approved":
+		return "proposal.rule"
+	}
+	return ""
 }
 
 // GroupMessageSurface is the owner surface a code is shown on, or "".
@@ -188,6 +207,11 @@ func (t GroupMessageTable) Pattern(code string) string {
 	}
 	if code == GroupMessageValidUntilHint {
 		return strings.ToLower(t.Pattern(GroupMessageDateFormat))
+	}
+	if wider := GroupMessageUnwordedFallsBackTo(code); wider != "" {
+		if _, ok := t.Sentences[wider]; ok {
+			return t.Pattern(wider)
+		}
 	}
 	return GroupMessageNeutralEnglish(code)
 }
@@ -337,6 +361,7 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "requires.three", NeutralEnglish: "three owners"},
 	{Code: "requires.count", NeutralEnglish: "{count} owners"},
 	{Code: "requires.all", NeutralEnglish: "all owners"},
+	{Code: "requires.all-only-you", NeutralEnglish: "all owners, which is only you now"},
 	{Code: "requires.unknown", NeutralEnglish: "unknown"},
 	{Code: "requires.moderator-one", NeutralEnglish: "one moderator"},
 	{Code: "requires.moderator-count", NeutralEnglish: "{count} moderators"},
@@ -360,6 +385,7 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "proposal.title.role-catalogue", NeutralEnglish: "Change role catalogue"},
 	{Code: "proposal.expires", NeutralEnglish: "Expires {date}."},
 	{Code: "proposal.rule", NeutralEnglish: "{rule}: needs {requires}. {approved} approved."},
+	{Code: "proposal.rule.none-approved", NeutralEnglish: "{rule}: needs {requires}. Nobody has approved yet."},
 	{Code: "journal.created", NeutralEnglish: "Proposal: {summary}"},
 	{Code: "journal.approved", NeutralEnglish: "Approved by {actor}: {summary}"},
 	{Code: "journal.rejected", NeutralEnglish: "Rejected by {actor}: {summary}"},

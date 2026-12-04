@@ -874,3 +874,54 @@ func TestGroupNFKCWithoutStreamSafeInsertion(t *testing.T) {
 		t.Error("U+034F in a folded name")
 	}
 }
+
+// The rule line of the proposal in the approved v2 image
+// gruppe-forslag-*-v2.png: «Krever alle eiere, det er bare deg nå. Ingen har
+// godkjent ennå.»
+func TestGroupProposalRuleLineOfTheApprovedV2Image(t *testing.T) {
+	worded, err := ValidateGroupMessageTable(map[string]string{
+		"requires.all":                "alle eiere",
+		"requires.all-only-you":       "alle eiere, det er bare deg nå",
+		"proposal.rule":               "Krever {requires}. {approved} har godkjent.",
+		"proposal.rule.none-approved": "Krever {requires}. Ingen har godkjent ennå.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := worded.Sentence("proposal.rule.none-approved", map[string]string{"requires": worded.Sentence("requires.all-only-you", nil)}); got != "Krever alle eiere, det er bare deg nå. Ingen har godkjent ennå." {
+		t.Errorf("none approved %q", got)
+	}
+	if got := worded.Sentence("proposal.rule", map[string]string{"requires": "alle eiere", "approved": "1"}); got != "Krever alle eiere. 1 har godkjent." {
+		t.Errorf("one approved %q", got)
+	}
+	// A group worded before the two codes keeps its own words for them.
+	older, err := ValidateGroupMessageTable(map[string]string{
+		"requires.all":  "alle eiere",
+		"proposal.rule": "{rule}: krever {requires}. {approved} har godkjent.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := older.Sentence("requires.all-only-you", nil); got != "alle eiere" {
+		t.Errorf("older only-you %q", got)
+	}
+	if got := older.Sentence("proposal.rule.none-approved", map[string]string{"rule": "R", "requires": "én eier", "approved": "0"}); got != "R: krever én eier. 0 har godkjent." {
+		t.Errorf("older none approved %q", got)
+	}
+	neutral := GroupMessageTable{}
+	if got := neutral.Sentence("proposal.rule.none-approved", map[string]string{"rule": "Change policy or owners", "requires": neutral.Sentence("requires.all-only-you", nil)}); got != "Change policy or owners: needs all owners, which is only you now. Nobody has approved yet." {
+		t.Errorf("neutral %q", got)
+	}
+	for sentences, refused := range map[string]bool{
+		"proposal.rule|{rule}: {approved} approved.":                true,
+		"proposal.rule.none-approved|{rule}: nobody yet.":           true,
+		"proposal.rule.none-approved|Needs {requires}. {approved}.": true,
+		"proposal.rule|Needs {requires}. {approved} approved.":      false,
+	} {
+		parts := strings.SplitN(sentences, "|", 2)
+		_, err := ValidateGroupMessageTable(map[string]string{parts[0]: parts[1]})
+		if (err != nil) != refused {
+			t.Errorf("%s: err %v", sentences, err)
+		}
+	}
+}
