@@ -429,8 +429,8 @@ func TestAccessMatrixMatchesSharedTable(t *testing.T) {
 		}
 	}
 	issuer := f.cases["org.role.valid"].Related["issuerDID"]
-	// The credential's subject (bob) presents it, or a stranger (carol) does.
-	requesters := map[string]string{"": "bob", "stranger": "carol"}
+	// The credential's subject (bob) presents it, or a stranger (mallory, as in the other group tests) does.
+	requesters := map[string]string{"": "bob", "stranger": "mallory"}
 	for _, scenario := range matrix.Scenarios {
 		scenario := scenario
 		t.Run(scenario.ID, func(t *testing.T) {
