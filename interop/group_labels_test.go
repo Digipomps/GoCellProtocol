@@ -43,6 +43,8 @@ func groupSummaryTextCanonical(encoded []byte) ([]byte, error) {
 		Locale: input["locale"].(string), Catalogue: catalogue, Names: map[string]string{},
 		Credentials: map[string]GroupSummaryCredential{}, TimeZoneID: input["timeZoneID"].(string),
 	}
+	context.Now, _ = input["now"].(string)
+	context.Journal, _ = input["journal"].(bool)
 	if context.Policy, err = policyOf("policy"); err != nil {
 		return nil, err
 	}

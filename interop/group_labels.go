@@ -292,11 +292,18 @@ func (l GroupLabels) RoleName(roleID string, catalogue GroupRoleCatalogue, polic
 	return GroupLabel{Text: text, Gap: &GroupLabelGap{Kind: GroupGapRole, ID: roleID, Locale: locale}}
 }
 
-func (l GroupLabels) identityName(id string, names map[string]string, locale string, gaps *[]GroupLabelGap) string {
+// identityName is an identity as named in names, or by the last four
+// characters of its id. With withSuffix, a named identity is said with the
+// last four characters of its id too (Swift identityName(withSuffix:)).
+func (l GroupLabels) identityName(id string, names map[string]string, locale string, withSuffix bool, gaps *[]GroupLabelGap) string {
+	suffix := lastCharacters(id, 4)
 	if name := names[id]; name != "" {
+		if withSuffix {
+			return l.Sentence("identity.named", map[string]string{"name": name, "suffix": suffix}, locale, gaps)
+		}
 		return name
 	}
-	return l.Sentence("identity.short", map[string]string{"suffix": lastCharacters(id, 4)}, locale, gaps)
+	return l.Sentence("identity.short", map[string]string{"suffix": suffix}, locale, gaps)
 }
 
 // lastCharacters is Swift's String.suffix(n), counted in scalars here: ids
@@ -380,6 +387,13 @@ type GroupSummaryContext struct {
 	// so that a role that keeps its id and changes its label is said to
 	// change.
 	PreviousCatalogue *GroupRoleCatalogue
+	// Now is when it is shown (ISO 8601), so that a date that is today is
+	// said as today. Empty: every date is said as a date.
+	Now string
+	// Journal is for a line in the group's journal rather than for an
+	// approver: names without their identity suffix, no dates on what an
+	// amendment grants, and no line saying which version becomes which.
+	Journal bool
 }
 
 // GroupSummaryText is a signed summary as an approver reads it.
@@ -409,7 +423,7 @@ func (l GroupLabels) Render(payloadSummary string, context GroupSummaryContext) 
 		}
 		return found.Text
 	}
-	name := func(id string) string { return l.identityName(id, context.Names, locale, &gaps) }
+	name := func(id string) string { return l.identityName(id, context.Names, locale, !context.Journal, &gaps) }
 	say := func(key string, values map[string]string) {
 		parts = append(parts, l.Sentence(key, values, locale, &gaps))
 	}
@@ -458,13 +472,19 @@ func (l GroupLabels) Render(payloadSummary string, context GroupSummaryContext) 
 			}
 			credentials = append(credentials, l.Sentence("credential.short", map[string]string{"suffix": lastCharacters(id, 4)}, locale, &gaps))
 		}
-		say("summary.role-revoke", map[string]string{
+		// One credential is said as the role it was; more as a count.
+		key := "summary.role-revoke"
+		if text("count") == "1" {
+			key = "summary.role-revoke-one"
+		}
+		say(key, map[string]string{
 			"group": text("group"), "count": text("count"), "credentials": join(credentials), "sequence": text("sequence"),
 		})
 	case SummaryStatusListGenesis:
 		say("summary.status-list-genesis", nil)
 	case SummaryPolicyAmend:
-		l.renderAmendment(summary, context, separator, role, name, say, func(gap GroupLabelGap) { gaps = append(gaps, gap) })
+		date := func(iso string) string { return l.date(iso, context.TimeZoneID, locale, &gaps) }
+		l.renderAmendment(summary, context, separator, role, name, date, say, func(gap GroupLabelGap) { gaps = append(gaps, gap) })
 	case SummaryCatalogue:
 		version := text("version")
 		var roles []string
@@ -527,7 +547,8 @@ func (l GroupLabels) Render(payloadSummary string, context GroupSummaryContext) 
 }
 
 func (l GroupLabels) renderAmendment(summary OrganizationSummary, context GroupSummaryContext, separator string,
-	role func(string, *GovernancePolicy) string, name func(string) string, say func(string, map[string]string), note func(GroupLabelGap)) {
+	role func(string, *GovernancePolicy) string, name func(string) string, date func(string) string,
+	say func(string, map[string]string), note func(GroupLabelGap)) {
 	locale := context.Locale
 	after := context.NextPolicy
 	if after == nil {
@@ -539,7 +560,6 @@ func (l GroupLabels) renderAmendment(summary OrganizationSummary, context GroupS
 		}
 		return "?"
 	}
-	say("summary.policy-amend", map[string]string{"from": text("from"), "to": text("to")})
 	type grouped struct {
 		role string
 		ids  []string
@@ -584,15 +604,54 @@ func (l GroupLabels) renderAmendment(summary OrganizationSummary, context GroupS
 		}
 		return strings.Join(shown, separator)
 	}
+	// Who gets a role is said first, with the day the proposed policy gives
+	// it from when all of them get it from the same day, and that day as
+	// today when it is the day the summary is shown.
+	today, hasToday := "", context.Now != ""
+	if hasToday {
+		today = date(context.Now)
+	}
 	for _, entry := range byRole(summary.ListArg("granted")) {
 		values := map[string]string{"names": names(entry.ids)}
 		values["role"] = role(entry.role, after)
-		say("summary.policy.role-granted", values)
+		key := "summary.policy.role-granted"
+		// The distinct days; "" stands for a member the proposed policy does
+		// not have.
+		days := map[string]bool{}
+		for _, id := range entry.ids {
+			day := ""
+			if context.NextPolicy != nil {
+				for _, member := range context.NextPolicy.Members {
+					if member.Identity.UUID == id {
+						day = "\x00" + date(member.ValidFrom)
+						break
+					}
+				}
+			}
+			days[day] = true
+		}
+		if !context.Journal && len(days) == 1 {
+			for day := range days {
+				if day != "" {
+					shown := day[1:]
+					if hasToday && shown == today {
+						key = "summary.policy.role-granted-today"
+					} else {
+						key = "summary.policy.role-granted-from"
+						values["date"] = shown
+					}
+				}
+			}
+		}
+		say(key, values)
 	}
 	for _, entry := range byRole(summary.ListArg("withdrawn")) {
 		values := map[string]string{"names": names(entry.ids)}
 		values["role"] = role(entry.role, context.Policy)
 		say("summary.policy.role-withdrawn", values)
+	}
+	if !context.Journal {
+		say("summary.policy-amend", map[string]string{"from": text("from"), "to": text("to")})
 	}
 	if changed := summary.ListArg("membersChanged"); len(changed) > 0 {
 		say("summary.policy.members-changed", map[string]string{"names": names(changed)})
