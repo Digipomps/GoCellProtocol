@@ -400,6 +400,7 @@ type accessMatrix struct {
 		IssuerTrusted bool   `json:"issuerTrusted"`
 		Status        string `json:"status"`
 		ExpectedRole  string `json:"expectedRole"`
+		Requester     string `json:"requester"`
 		Decision      string `json:"decision"`
 		Reason        string `json:"reason"`
 	} `json:"scenarios"`
@@ -415,48 +416,69 @@ func TestAccessMatrixMatchesSharedTable(t *testing.T) {
 	if err := json.Unmarshal(raw, &matrix); err != nil {
 		t.Fatal(err)
 	}
-	if len(matrix.Scenarios) != 7 {
-		t.Fatalf("want 7 scenarios, got %d", len(matrix.Scenarios))
+	if len(matrix.Scenarios) != 8 {
+		t.Fatalf("want 8 scenarios, got %d", len(matrix.Scenarios))
+	}
+	ids := map[string]bool{}
+	for _, scenario := range matrix.Scenarios {
+		ids[scenario.ID] = true
+	}
+	for _, id := range []string{"valid", "stranger", "wrong-role", "revoked", "expired"} {
+		if !ids[id] {
+			t.Fatalf("scenario %s of test.ge.condition-interop is missing", id)
+		}
 	}
 	issuer := f.cases["org.role.valid"].Related["issuerDID"]
-	bob, _ := DIDKey(f.descriptors["bob"])
+	// The credential's subject (bob) presents it, or a stranger (carol) does.
+	requesters := map[string]string{"": "bob", "stranger": "carol"}
 	for _, scenario := range matrix.Scenarios {
-		credentialCase := "org.role.valid"
-		if scenario.Credential == "tampered" {
-			credentialCase = "org.role.tampered"
-		}
-		credential := f.decode(t, credentialCase).(*VCClaim)
-		now := f.verifyAt
-		if scenario.Credential == "expired" {
-			// Check after the signed validUntil (2027-06-30) instead of issuing a new credential.
-			now, _ = ParseISO8601("2027-07-01T00:00:00Z")
-		}
-		mirroredAt := now
-		if scenario.Status == "stale" {
-			mirroredAt = now.Add(-time.Duration(matrix.MaxMirrorAge+1) * time.Second)
-		}
-		registry := NewCredentialStatusRegistry()
-		if err := registry.Accept(f.decode(t, "org.status.v1").(*OrganizationRoleStatusList), mirroredAt); err != nil {
-			t.Fatal(err)
-		}
-		if scenario.Status == "revoked" {
-			if err := registry.Accept(f.decode(t, "org.status.v2").(*OrganizationRoleStatusList), mirroredAt); err != nil {
+		scenario := scenario
+		t.Run(scenario.ID, func(t *testing.T) {
+			party, known := requesters[scenario.Requester]
+			if !known {
+				t.Fatalf("%s: unknown requester %q", scenario.ID, scenario.Requester)
+			}
+			requester, err := DIDKey(f.descriptors[party])
+			if err != nil {
 				t.Fatal(err)
 			}
-		}
-		trusted := map[string][]string{}
-		if scenario.IssuerTrusted {
-			trusted[issuer] = []string{matrix.ContextID}
-		}
-		result := RoleAccess(credential, RoleAccessRequest{TrustedIssuers: trusted, ContextID: matrix.ContextID,
-			RequesterDID: bob, RequiredType: "InteropGruppeRoleCredential", ExpectedRole: scenario.ExpectedRole,
-			Registry: registry, Now: now, RequireRevocationCheck: true})
-		decision := "unresolved"
-		if result.Decision == "trusted" {
-			decision = "met"
-		}
-		if decision != scenario.Decision || !contains(result.Reasons, scenario.Reason) {
-			t.Errorf("%s: %s %v, want %s with %s", scenario.ID, decision, result.Reasons, scenario.Decision, scenario.Reason)
-		}
+			credentialCase := "org.role.valid"
+			if scenario.Credential == "tampered" {
+				credentialCase = "org.role.tampered"
+			}
+			credential := f.decode(t, credentialCase).(*VCClaim)
+			now := f.verifyAt
+			if scenario.Credential == "expired" {
+				// Check after the signed validUntil (2027-06-30) instead of issuing a new credential.
+				now, _ = ParseISO8601("2027-07-01T00:00:00Z")
+			}
+			mirroredAt := now
+			if scenario.Status == "stale" {
+				mirroredAt = now.Add(-time.Duration(matrix.MaxMirrorAge+1) * time.Second)
+			}
+			registry := NewCredentialStatusRegistry()
+			if err := registry.Accept(f.decode(t, "org.status.v1").(*OrganizationRoleStatusList), mirroredAt); err != nil {
+				t.Fatal(err)
+			}
+			if scenario.Status == "revoked" {
+				if err := registry.Accept(f.decode(t, "org.status.v2").(*OrganizationRoleStatusList), mirroredAt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			trusted := map[string][]string{}
+			if scenario.IssuerTrusted {
+				trusted[issuer] = []string{matrix.ContextID}
+			}
+			result := RoleAccess(credential, RoleAccessRequest{TrustedIssuers: trusted, ContextID: matrix.ContextID,
+				RequesterDID: requester, RequiredType: "InteropGruppeRoleCredential", ExpectedRole: scenario.ExpectedRole,
+				Registry: registry, Now: now, RequireRevocationCheck: true})
+			decision := "unresolved"
+			if result.Decision == "trusted" {
+				decision = "met"
+			}
+			if decision != scenario.Decision || !contains(result.Reasons, scenario.Reason) {
+				t.Errorf("%s: %s %v, want %s with %s", scenario.ID, decision, result.Reasons, scenario.Decision, scenario.Reason)
+			}
+		})
 	}
 }
