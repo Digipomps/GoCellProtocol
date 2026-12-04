@@ -109,6 +109,8 @@ var groupMessagePlaceholders = map[string][]string{
 	"journal.policy-amended":              {"version", "changes", "names"},
 	"journal.signed":                      {"summary", "names"},
 	"recipient.resolved-accepted":         {"label", "suffix"},
+	"recipient.resolved-unnamed":          {"suffix"},
+	"recipient.resolved-unnamed-accepted": {"suffix"},
 	"my-role.issuer":                      {"group", "names"},
 	"my-role.issuer-revoked":              {"group", "names"},
 	"my-role.validity":                    {"date"},
@@ -165,6 +167,10 @@ func GroupMessageUnwordedFallsBackTo(code string) string {
 		return "journal.genesis"
 	case "recipient.resolved-accepted":
 		return "recipient.resolved"
+	case "recipient.resolved-unnamed":
+		return "identity.short"
+	case "recipient.resolved-unnamed-accepted":
+		return "recipient.resolved-unnamed"
 	}
 	return ""
 }
@@ -413,6 +419,8 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "proposal.title.policy-amend", NeutralEnglish: "Change policy"},
 	{Code: "proposal.title.policy-amend-version", NeutralEnglish: "Change policy (v{version})"},
 	{Code: "proposal.title.role-catalogue", NeutralEnglish: "Change role catalogue"},
+	{Code: "proposal.title.membership-admit", NeutralEnglish: "Admit member"},
+	{Code: "proposal.title.membership-revoke", NeutralEnglish: "Remove member"},
 	{Code: "proposal.title.owner-add", NeutralEnglish: "Add {names} as owner (policy v{version})"},
 	{Code: "proposal.title.owner-remove", NeutralEnglish: "Remove {names} as owner (policy v{version})"},
 	{Code: "proposal.title.agreement", NeutralEnglish: "Switch the ownership agreement to “{template}” (policy v{version})"},
@@ -433,6 +441,8 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "recipient.not-found", NeutralEnglish: "No recipient found for this reference."},
 	{Code: "recipient.resolved", NeutralEnglish: "{label} (identity …{suffix})"},
 	{Code: "recipient.resolved-accepted", NeutralEnglish: "{label} (identity …{suffix}), has accepted the invitation"},
+	{Code: "recipient.resolved-unnamed", NeutralEnglish: "identity …{suffix}"},
+	{Code: "recipient.resolved-unnamed-accepted", NeutralEnglish: "identity …{suffix}, has accepted the invitation"},
 	{Code: "new-role.preview", NeutralEnglish: "{group} confirms that {who} is {role}, valid until {date}. The credential can be revoked."},
 	{Code: "new-role.preview-cohort", NeutralEnglish: "{group} confirms that {who} is {role} in the cohort {cohort}, valid until {date}. The credential can be revoked."},
 	{Code: "new-role.rule", NeutralEnglish: "{rule}: needs {requires}. You approve with a passkey, and the vault signs."},

@@ -292,18 +292,55 @@ func (l GroupLabels) RoleName(roleID string, catalogue GroupRoleCatalogue, polic
 	return GroupLabel{Text: text, Gap: &GroupLabelGap{Kind: GroupGapRole, ID: roleID, Locale: locale}}
 }
 
-// identityName is an identity as named in names, or by the last four
-// characters of its id. With withSuffix, a named identity is said with the
-// last four characters of its id too (Swift identityName(withSuffix:)).
-func (l GroupLabels) identityName(id string, names map[string]string, locale string, withSuffix bool, gaps *[]GroupLabelGap) string {
-	suffix := lastCharacters(id, 4)
-	if name := names[id]; name != "" {
+// identityName is an identity as named in names, or by its suffix. With
+// withSuffix, a named identity is said with its suffix too (Swift
+// identityName(withSuffix:)). The suffix is the last four characters of the
+// identity's did:key, whichever id a summary keys it by: keys maps a uuid to
+// the DID of the key the group has for it.
+func (l GroupLabels) identityName(id string, names map[string]string, keys map[string]string, locale string, withSuffix bool, gaps *[]GroupLabelGap) string {
+	key := id
+	if did, ok := keys[id]; ok {
+		key = did
+	}
+	suffix := IdentitySuffix(key)
+	name := names[id]
+	if name == "" {
+		name = names[key]
+	}
+	if name != "" {
 		if withSuffix {
 			return l.Sentence("identity.named", map[string]string{"name": name, "suffix": suffix}, locale, gaps)
 		}
 		return name
 	}
 	return l.Sentence("identity.short", map[string]string{"suffix": suffix}, locale, gaps)
+}
+
+// IdentitySuffix is the suffix an identity is shown by: the last four
+// characters of id, which is its did:key wherever the group has its key
+// (Swift GroupLabels.identitySuffix).
+func IdentitySuffix(id string) string { return lastCharacters(id, 4) }
+
+// IdentityKeys maps the uuid of every member of policies to the did:key of
+// their key (Swift GroupLabels.identityKeys): a summary that names people by
+// uuid shows them by the suffix of their key, as a role summary that names
+// them by DID does.
+func IdentityKeys(policies ...*GovernancePolicy) map[string]string {
+	keys := map[string]string{}
+	for _, policy := range policies {
+		if policy == nil {
+			continue
+		}
+		for _, member := range policy.Members {
+			if _, seen := keys[member.Identity.UUID]; seen {
+				continue
+			}
+			if did, err := DIDKey(member.Identity); err == nil {
+				keys[member.Identity.UUID] = did
+			}
+		}
+	}
+	return keys
 }
 
 // lastCharacters is Swift's String.suffix(n), counted in scalars here: ids
@@ -423,7 +460,10 @@ func (l GroupLabels) Render(payloadSummary string, context GroupSummaryContext) 
 		}
 		return found.Text
 	}
-	name := func(id string) string { return l.identityName(id, context.Names, locale, !context.Journal, &gaps) }
+	keys := IdentityKeys(context.Policy, context.NextPolicy)
+	name := func(id string) string {
+		return l.identityName(id, context.Names, keys, locale, !context.Journal, &gaps)
+	}
 	say := func(key string, values map[string]string) {
 		parts = append(parts, l.Sentence(key, values, locale, &gaps))
 	}
@@ -604,12 +644,22 @@ func (l GroupLabels) renderAmendment(summary OrganizationSummary, context GroupS
 		}
 		return strings.Join(shown, separator)
 	}
-	// Who gets a role is said first, with the day the proposed policy gives
-	// it from when all of them get it from the same day, and that day as
-	// today when it is the day the summary is shown.
+	// Who gets a role is said first, with the day they get it from when all
+	// of them get it from the same day, and that day as today when it is the
+	// day the summary is shown. A member's validFrom is when the change was
+	// proposed; nobody gets a role before the vault signs it, so a day
+	// already past is said as the day the summary is shown (the later of
+	// validFrom and now).
 	today, hasToday := "", context.Now != ""
 	if hasToday {
 		today = date(context.Now)
+	}
+	shownAt, hasShownAt := groupDate(context.Now)
+	since := func(validFrom string) string {
+		if at, ok := groupDate(validFrom); ok && hasShownAt && hasToday && at.Before(shownAt) {
+			return date(context.Now)
+		}
+		return date(validFrom)
 	}
 	for _, entry := range byRole(summary.ListArg("granted")) {
 		values := map[string]string{"names": names(entry.ids)}
@@ -623,7 +673,7 @@ func (l GroupLabels) renderAmendment(summary OrganizationSummary, context GroupS
 			if context.NextPolicy != nil {
 				for _, member := range context.NextPolicy.Members {
 					if member.Identity.UUID == id {
-						day = "\x00" + date(member.ValidFrom)
+						day = "\x00" + since(member.ValidFrom)
 						break
 					}
 				}
