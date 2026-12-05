@@ -136,9 +136,29 @@ func membershipPresented(parties map[string]IdentityPublicKeyDescriptor) map[str
 	otherKey.PublicKey, otherKey.Algorithm, otherKey.CurveType = parties["mallory"].PublicKey, parties["mallory"].Algorithm, parties["mallory"].CurveType
 	relabelled := moderator
 	relabelled.DisplayName = strPtr("Carol the Moderator")
+	holderOtherKey := parties["bob"]
+	holderOtherKey.PublicKey, holderOtherKey.Algorithm, holderOtherKey.CurveType = parties["mallory"].PublicKey, parties["mallory"].Algorithm, parties["mallory"].CurveType
 	return map[string]IdentityPublicKeyDescriptor{
 		"owner": parties["alice"], "moderator": moderator, "stranger": parties["mallory"],
 		"moderator-other-uuid": otherUUID, "moderator-other-key": otherKey, "moderator-relabelled": relabelled,
+		"holder": parties["bob"], "holder-other-key": holderOtherKey,
+	}
+}
+
+// membershipIssued is what the group issued in group.membership-contract,
+// built in Go: Bob's credential, and Carol's, revoked.
+func membershipIssued(t *testing.T, parties map[string]IdentityPublicKeyDescriptor) []map[string]any {
+	t.Helper()
+	did := func(name string) string {
+		value, err := DIDKey(parties[name])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	return []map[string]any{
+		{"credentialSubject": map[string]any{"id": did("bob")}, "revoked": false},
+		{"credentialSubject": map[string]any{"id": did("carol")}, "revoked": true},
 	}
 }
 
@@ -167,6 +187,13 @@ func goMembershipContractObject(t *testing.T, encoded []byte) map[string]any {
 		presentedObjects[name] = descriptorWire(descriptor)
 	}
 	object["presented"] = presentedObjects
+	issued := membershipIssued(t, f.parties)
+	issuedObjects := make([]any, len(issued))
+	for i, credential := range issued {
+		issuedObjects[i] = credential
+	}
+	object["issued"] = issuedObjects
+	subjects := IssuedSubjectIDs(issued)
 	var rows []any
 	for _, raw := range swift["verdicts"].([]any) {
 		row := raw.(map[string]any)
@@ -178,6 +205,8 @@ func goMembershipContractObject(t *testing.T, encoded []byte) map[string]any {
 			"policy": row["policy"], "presented": row["presented"],
 			"membershipAdmitted": policy.MembershipCellMember(descriptor) != nil,
 			"groupAdmitted":      policy.GroupCellOwner(descriptor) != nil,
+			"holder":             MembershipHolder(descriptor, subjects),
+			"agreementAdmitted":  policy.MembershipAgreementAdmits(descriptor, subjects),
 		})
 	}
 	object["verdicts"] = rows

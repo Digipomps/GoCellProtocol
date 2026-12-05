@@ -38,6 +38,8 @@ const (
 	GroupMessageValidUntilHint     = "new-role.valid-until.placeholder"
 	GroupSurfaceOwner              = "owner"
 	GroupSurfaceNewRole            = "new-role"
+	// GroupSurfaceMyRoles is the holder's surface «Mine roller».
+	GroupSurfaceMyRoles = "my-roles"
 )
 
 type groupMessageCodeInfo struct {
@@ -175,7 +177,7 @@ func GroupMessageUnwordedFallsBackTo(code string) string {
 	return ""
 }
 
-// GroupMessageSurface is the owner surface a code is shown on, or "".
+// GroupMessageSurface is the surface a code is shown on, or "".
 func GroupMessageSurface(code string) string {
 	switch {
 	case strings.HasPrefix(code, "owner.") && code != "owner.since":
@@ -185,6 +187,8 @@ func GroupMessageSurface(code string) string {
 		code == "new-role.cohort.placeholder" || code == "new-role.valid-until" || code == GroupMessageValidUntilHint ||
 		code == "new-role.preview.heading" || code == "new-role.submit" || code == "new-role.cancel":
 		return GroupSurfaceNewRole
+	case code == "my-roles.title" || code == "my-roles.about" || code == "my-roles.revoked.heading":
+		return GroupSurfaceMyRoles
 	}
 	return ""
 }
@@ -487,4 +491,7 @@ var groupMessageCodeList = []groupMessageCodeInfo{
 	{Code: "my-role.validity-revoked", NeutralEnglish: "Was valid until {date}"},
 	{Code: "my-role.validity-revoked-cohort", NeutralEnglish: "Cohort {cohort} · was valid until {date}"},
 	{Code: "my-role.revoked-note", NeutralEnglish: "{group} revoked the role “{role}” on {date}. Cells that required it no longer let you in. Ask one of the owners if this is wrong."},
+	{Code: "my-roles.title", NeutralEnglish: "My roles"},
+	{Code: "my-roles.about", NeutralEnglish: "Roles are proofs other cells can check. They give no access to your data."},
+	{Code: "my-roles.revoked.heading", NeutralEnglish: "The role has been revoked"},
 }

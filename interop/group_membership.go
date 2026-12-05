@@ -175,6 +175,48 @@ func (p *GovernancePolicy) MembershipCellMember(presented IdentityPublicKeyDescr
 	return nil
 }
 
+// IssuedSubjectIDs is the credentialSubject.id of each credential, where it
+// is a string (Swift GroupMembershipContract.issuedSubjectIDs).
+func IssuedSubjectIDs(credentials []map[string]any) []string {
+	var out []string
+	for _, credential := range credentials {
+		subject, ok := credential["credentialSubject"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, ok := subject["id"].(string); ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// MembershipHolder is the holder check the membership cell's state and its
+// template's condition ask (Swift GroupMembershipContract.isHolder): the
+// did:key of presented's key is the subject of a credential the group
+// issued, revoked or not. The key decides; the uuid and the label take no
+// part. False for a key that has no did:key.
+func MembershipHolder(presented IdentityPublicKeyDescriptor, issuedSubjects []string) bool {
+	did, err := DIDKey(presented)
+	if err != nil {
+		return false
+	}
+	for _, subject := range issuedSubjects {
+		if subject == did {
+			return true
+		}
+	}
+	return false
+}
+
+// MembershipAgreementAdmits is admission.agreement, the membership cell
+// template's one condition, in a ready group: a moderator
+// (MembershipCellMember) or a holder (MembershipHolder). Swift
+// GroupMembershipContract.agreementAdmits.
+func (p *GovernancePolicy) MembershipAgreementAdmits(presented IdentityPublicKeyDescriptor, issuedSubjects []string) bool {
+	return p.MembershipCellMember(presented) != nil || MembershipHolder(presented, issuedSubjects)
+}
+
 // GroupCellOwner is the group cell's condition in a ready group: the owner
 // (a member holding ownerRoleID) whose key presented has.
 func (p *GovernancePolicy) GroupCellOwner(presented IdentityPublicKeyDescriptor) *IdentityPublicKeyDescriptor {
