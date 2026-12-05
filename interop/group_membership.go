@@ -55,7 +55,11 @@ func GroupNationalIDPseudonym(key []byte, groupAnchorID, country, number string)
 // ---- The membership cell (iteration 6, access-in-agreement) --------------------------
 //
 // Moderators admit and remove members through a cell of their own, with its
-// own Agreement template; the group cell stays for owners only. Mirrors
+// own Agreement template; the group cell stays for owners only. A holder of
+// a credential the group issued reads its own roles there too (label
+// myRole, key state: «Mine roller»): the template's condition
+// (admission.agreement) admits a moderator or such a holder, and every
+// moderator key asks admission.admitted again. Mirrors
 // GroupEntityContract.swift (GroupMembershipContract) and
 // GovernancePolicy+Access.swift.
 
@@ -64,13 +68,23 @@ const (
 	// GroupMembershipCellSuffix is GroupNames.membershipSuffix: the
 	// membership cell is named after the group cell.
 	GroupMembershipCellSuffix = "-membership"
-	// GroupAdmissionKeypath is the one condition both cells' templates carry.
+	// GroupAdmissionKeypath is the group cell template's one condition.
 	GroupAdmissionKeypath = "target.admission.admitted"
+	// MembershipAgreementKeypath is the membership cell template's one
+	// condition: a moderator, or a holder of a credential the group issued
+	// to the requester's key.
+	MembershipAgreementKeypath = "target.admission.agreement"
+	// MembershipModeratorCheck is the key every moderator key of the
+	// membership cell asks again at every call.
+	MembershipModeratorCheck = "admission.admitted"
+	// MembershipHolderLabel is the label «Mine roller» reads the
+	// membership cell by: myRole.state.roles.
+	MembershipHolderLabel = "myRole"
 )
 
 var (
-	MembershipOpenKeys          = []string{"admission.admitted"}
-	MembershipReadKeys          = []string{"proposals.mine"}
+	MembershipOpenKeys          = []string{"admission.admitted", "admission.agreement"}
+	MembershipReadKeys          = []string{"proposals.mine", "state"}
 	MembershipWriteKeys         = []string{"admit.propose", "revoke.propose", "proposal.challenge", "proposal.approve", "proposal.reject"}
 	MembershipPurposeNames      = []string{"access-in-agreement"}
 	MembershipCellActionClasses = append([]string{}, MembershipActions...)
@@ -183,9 +197,12 @@ func sameKeyMaterial(a, b IdentityPublicKeyDescriptor) bool {
 // group.membership-contract.json: what the code says now.
 func GroupMembershipContractObject() map[string]any {
 	conditions := []any{map[string]any{"keypath": GroupAdmissionKeypath, "expectedValue": true}}
+	membershipConditions := []any{map[string]any{"keypath": MembershipAgreementKeypath, "expectedValue": true}}
 	return map[string]any{
 		"membership": map[string]any{
 			"label":           MembershipContractLabel,
+			"holderLabel":     MembershipHolderLabel,
+			"moderatorCheck":  MembershipModeratorCheck,
 			"open":            stringsAny(MembershipOpenKeys),
 			"read":            stringsAny(MembershipReadKeys),
 			"write":           stringsAny(MembershipWriteKeys),
@@ -194,7 +211,7 @@ func GroupMembershipContractObject() map[string]any {
 			"purposeNames":    stringsAny(MembershipPurposeNames),
 			"actionClasses":   stringsAny(MembershipCellActionClasses),
 			"cellNameSuffix":  GroupMembershipCellSuffix,
-			"template":        map[string]any{"admission": "automaticWhenConditionsMet", "conditions": conditions},
+			"template":        map[string]any{"admission": "automaticWhenConditionsMet", "conditions": membershipConditions},
 		},
 		"group": map[string]any{"label": GroupContractLabel, "conditions": conditions},
 	}
