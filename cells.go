@@ -24,11 +24,13 @@ type VaultNoteRecord struct {
 	Tags             []string `json:"tags"`
 	CreatedAtEpochMs int64    `json:"createdAtEpochMs"`
 	UpdatedAtEpochMs int64    `json:"updatedAtEpochMs"`
+	Path             string   `json:"path,omitempty"`
 }
 
 type VaultCell struct {
 	*GeneralCell
 	notes        map[string]VaultNoteRecord
+	trash        map[string]map[string]any
 	links        []map[string]any
 	operations   []map[string]any
 	stateVersion int
@@ -38,6 +40,7 @@ func NewVaultCell(owner *Identity) *VaultCell {
 	cell := &VaultCell{
 		GeneralCell: NewGeneralCell(owner, "Vault"),
 		notes:       map[string]VaultNoteRecord{},
+		trash:       map[string]map[string]any{},
 	}
 	cell.agreementTemplate.AddGrant("rw--", "vault")
 	cell.AddGetHandler("vault.state", cell.getState)
@@ -50,6 +53,9 @@ func NewVaultCell(owner *Identity) *VaultCell {
 		"vault.links.forward",
 		"vault.links.backlinks",
 	} {
+		cell.AddSetHandler(key, cell.setVault)
+	}
+	for _, key := range VaultNotebookOperations {
 		cell.AddSetHandler(key, cell.setVault)
 	}
 	return cell
@@ -80,6 +86,9 @@ func (c *VaultCell) setVault(ctx context.Context, keypath string, value any, req
 		return c.linksFor(payload, "fromNoteID", "toNoteID"), nil
 	case "vault.links.backlinks":
 		return c.linksFor(payload, "toNoteID", "fromNoteID"), nil
+	case "vault.note.rename", "vault.note.move", "vault.note.delete", "vault.note.restore", "vault.note.daily",
+		"vault.mentions.unlinked", "vault.mentions.link", "vault.export", "vault.import":
+		return c.notebook(keypath, payload, requester), nil
 	default:
 		return c.vaultError(keypath, "unknown_operation", keypath, nil), nil
 	}
@@ -98,11 +107,17 @@ func (c *VaultCell) createNote(payload map[string]any, requester *Identity) map[
 	if id == "" {
 		id = NewUUID()
 	}
+	if _, inTrash := c.trash[id]; inTrash {
+		return c.vaultError("vault.note.create", "conflict", "A note with this id is in the trash", map[string]any{"id": "in_trash"})
+	}
 	slug, _ := payload["slug"].(string)
 	tags := stringList(payload["tags"])
 	now := nowMillis()
-	note := VaultNoteRecord{ID: id, Slug: slug, Title: title, Content: content, Tags: tags, CreatedAtEpochMs: now, UpdatedAtEpochMs: now}
+	path, _ := payload["path"].(string)
+	note := VaultNoteRecord{ID: id, Slug: slug, Title: title, Content: content, Tags: tags, CreatedAtEpochMs: now, UpdatedAtEpochMs: now, Path: VaultNormalizedPath(path)}
 	c.notes[note.ID] = note
+	c.purgeExpiredTrash(now)
+	c.resyncWikiLinks(now)
 	c.mutate("note.create", "note", note.ID, requester)
 	return map[string]any{"status": "ok", "note": note}
 }
@@ -122,8 +137,15 @@ func (c *VaultCell) updateNote(payload map[string]any, requester *Identity) map[
 	if _, ok := payload["tags"]; ok {
 		note.Tags = stringList(payload["tags"])
 	}
-	note.UpdatedAtEpochMs = nowMillis()
+	if _, ok := payload["path"]; ok {
+		path, _ := payload["path"].(string)
+		note.Path = VaultNormalizedPath(path)
+	}
+	now := nowMillis()
+	note.UpdatedAtEpochMs = now
 	c.notes[id] = note
+	c.purgeExpiredTrash(now)
+	c.resyncWikiLinks(now)
 	c.mutate("note.update", "note", note.ID, requester)
 	return map[string]any{"status": "ok", "note": note}
 }
@@ -166,11 +188,23 @@ func (c *VaultCell) listNotes(payload map[string]any) map[string]any {
 		}
 		notes = filtered
 	}
+	if rawPath, ok := payload["path"].(string); ok {
+		folder := VaultNormalizedPath(rawPath)
+		below, _ := payload["includeSubfolders"].(bool)
+		filtered := notes[:0]
+		for _, note := range notes {
+			notePath := VaultNormalizedPath(note.Path)
+			if notePath == folder || (below && (folder == "" || strings.HasPrefix(notePath, folder+"/"))) {
+				filtered = append(filtered, note)
+			}
+		}
+		notes = filtered
+	}
 	tags := stringList(payload["tags"])
 	if len(tags) > 0 {
 		filtered := notes[:0]
 		for _, note := range notes {
-			if containsAll(note.Tags, tags) {
+			if containsAllFold(append(append([]string{}, note.Tags...), VaultInlineTags(note.Content)...), tags) {
 				filtered = append(filtered, note)
 			}
 		}
@@ -214,18 +248,32 @@ func (c *VaultCell) addLink(payload map[string]any, requester *Identity) map[str
 	if toID == "" {
 		toID, _ = payload["to"].(string)
 	}
-	if fromID == "" || toID == "" {
-		return c.vaultError("vault.link.add", "field_errors", "fromNoteID and toNoteID are required", nil)
+	toRef, _ := payload["toRef"].(string)
+	if toID != "" && toRef != "" {
+		return c.vaultError("vault.link.add", "conflict", "Give toNoteID or toRef, not both", map[string]any{"toRef": "conflict"})
+	}
+	if fromID == "" || (toID == "" && toRef == "") {
+		return c.vaultError("vault.link.add", "field_errors", "fromNoteID and toNoteID (or toRef) are required", nil)
 	}
 	relationship, _ := payload["relationship"].(string)
 	if relationship == "" {
 		relationship = "wiki"
 	}
 	link := map[string]any{"fromNoteID": fromID, "toNoteID": toID, "relationship": relationship, "createdAtEpochMs": nowMillis()}
-	if !linkExists(c.links, fromID, toID, relationship) {
-		c.links = append(c.links, link)
-		c.mutate("link.add", "link", fromID+"->"+toID, requester)
+	if toRef != "" {
+		link["toRef"] = toRef
 	}
+	for _, existing := range c.links {
+		if vaultLinkKey(existing) == vaultLinkKey(link) {
+			return map[string]any{"status": "ok", "link": existing}
+		}
+	}
+	c.links = append(c.links, link)
+	target := toID
+	if toRef != "" {
+		target = toRef
+	}
+	c.mutate("link.add", "link", fromID+"->"+target, requester)
 	return map[string]any{"status": "ok", "link": link}
 }
 
@@ -270,6 +318,7 @@ func (c *VaultCell) statePayload() map[string]any {
 		"link_count":       len(c.links),
 		"notes":            notes,
 		"links":            c.links,
+		"trash":            c.trashList(),
 		"operations":       c.operations,
 		"updatedAtEpochMs": nowMillis(),
 	}
