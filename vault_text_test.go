@@ -73,6 +73,10 @@ type vaultFixture struct {
 		Content string             `json:"content"`
 		Note    *VaultImportedNote `json:"note"`
 	} `json:"import"`
+	Unzip struct {
+		Base64 string             `json:"base64"`
+		Files  []VaultArchiveFile `json:"files"`
+	} `json:"unzip"`
 	Zip struct {
 		Files        []VaultArchiveFile `json:"files"`
 		Base64       string             `json:"base64"`
@@ -218,4 +222,17 @@ func TestVaultFixtureArchiveMatchesSwift(t *testing.T) {
 	if !ok || !reflect.DeepEqual(files, f.Zip.Files) {
 		t.Fatalf("unzip = %#v", files)
 	}
+}
+
+func TestVaultFixtureUnzipMatchesSwift(t *testing.T) {
+	f := loadVaultFixture(t)
+	raw, _ := base64.StdEncoding.DecodeString(f.Unzip.Base64)
+	files, ok := VaultUnzip(raw)
+	if !ok || !reflect.DeepEqual(files, f.Unzip.Files) {
+		t.Fatalf("unzip = %#v\nwant %#v", files, f.Unzip.Files)
+	}
+	h := newVaultHarness(t)
+	result := h.ok("vault.import", map[string]any{"archiveBase64": f.Unzip.Base64})
+	expectEqual(t, result["created"], 4, "created from zip")
+	expectEqual(t, h.call("vault.import", map[string]any{"archiveBase64": "aGVp"})["status"], "error", "bad zip")
 }

@@ -9,15 +9,18 @@ package cellprotocol
 // unchanged from CellProtocol Tests/CellBaseTests/Fixtures/VaultNotebook/.
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"sort"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -579,4 +582,66 @@ func VaultUnzipStored(data []byte) ([]VaultArchiveFile, bool) {
 
 func VaultZipBase64(files []VaultArchiveFile, modifiedEpochSeconds int64) string {
 	return base64.StdEncoding.EncodeToString(VaultZipStored(files, modifiedEpochSeconds))
+}
+
+// VaultUnzip reads any ordinary zip (stored or DEFLATE) like Swift VaultArchive.unzip: folders,
+// __MACOSX/ and dot-file components are left out, a single shared top folder is dropped, and
+// entries that are not UTF-8 come back with empty content.
+func VaultUnzip(data []byte) ([]VaultArchiveFile, bool) {
+	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, false
+	}
+	type entry struct {
+		name string
+		body []byte
+	}
+	entries := []entry{}
+	for _, file := range reader.File {
+		name := file.Name
+		skip := strings.HasSuffix(name, "/")
+		for _, component := range strings.Split(name, "/") {
+			if component != "" && (strings.HasPrefix(component, ".") || component == "__MACOSX") {
+				skip = true
+			}
+		}
+		if skip {
+			continue
+		}
+		if file.Method != zip.Store && file.Method != zip.Deflate {
+			return nil, false
+		}
+		rc, err := file.Open()
+		if err != nil {
+			return nil, false
+		}
+		body, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			return nil, false
+		}
+		entries = append(entries, entry{name, body})
+	}
+	tops := map[string]bool{}
+	allNested := true
+	for _, e := range entries {
+		tops[strings.SplitN(e.name, "/", 2)[0]] = true
+		if !strings.Contains(e.name, "/") {
+			allNested = false
+		}
+	}
+	dropTop := len(tops) == 1 && allNested
+	files := make([]VaultArchiveFile, 0, len(entries))
+	for _, e := range entries {
+		path := e.name
+		if dropTop {
+			path = strings.SplitN(e.name, "/", 2)[1]
+		}
+		content := ""
+		if utf8.Valid(e.body) {
+			content = string(e.body)
+		}
+		files = append(files, VaultArchiveFile{Path: path, Content: content})
+	}
+	return files, true
 }

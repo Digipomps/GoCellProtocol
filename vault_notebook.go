@@ -494,9 +494,22 @@ func (c *VaultCell) export(payload map[string]any) map[string]any {
 
 func (c *VaultCell) importFiles(payload map[string]any, requester *Identity) map[string]any {
 	const operation = "vault.import"
-	rawFiles, ok := payload["files"].([]any)
-	if !ok {
-		return c.vaultError(operation, "validation_failed", "Expected files", map[string]any{"files": "missing"})
+	rawFiles, hasFiles := payload["files"].([]any)
+	if archive, ok := payload["archiveBase64"].(string); ok {
+		data, err := base64.StdEncoding.DecodeString(archive)
+		var unpacked []VaultArchiveFile
+		if err == nil {
+			unpacked, ok = VaultUnzip(data)
+		}
+		if err != nil || !ok {
+			return c.vaultError(operation, "validation_failed", "The zip file could not be read", map[string]any{"archiveBase64": "unreadable_archive"})
+		}
+		for _, file := range unpacked {
+			rawFiles = append(rawFiles, map[string]any{"path": file.Path, "content": file.Content})
+		}
+	}
+	if len(rawFiles) == 0 && !hasFiles {
+		return c.vaultError(operation, "validation_failed", "Expected files or archiveBase64", map[string]any{"files": "missing"})
 	}
 	now := nowMillis()
 	created, updated := []string{}, []string{}
