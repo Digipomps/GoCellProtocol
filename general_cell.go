@@ -563,6 +563,16 @@ func (c *GeneralCell) AddAgreementAuthorizedBy(ctx context.Context, request Agre
 	return AgreementSigned, nil
 }
 
+// verifyRequesterIdentityControl checks a fresh proof against the public key
+// as it was presented before signing. Embedding cells inherit this check.
+func (c *GeneralCell) verifyRequesterIdentityControl(ctx context.Context, requester *Identity) bool {
+	if c == nil || requester == nil {
+		return false
+	}
+	expected := &Identity{UUID: requester.UUID, PublicSecureKey: requester.PublicSecureKey}
+	return identityProvesSigningKeyControl(ctx, expected, requester, c.IdentityDomain(), c.CellUUID(), "checkIdentityOrigin", "GeneralCell")
+}
+
 func (c *GeneralCell) conditionsHold(ctx context.Context, conditions []Condition, identity *Identity) bool {
 	target := c.target()
 	ctx = withEvaluatingConditions(ctx)

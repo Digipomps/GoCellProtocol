@@ -247,10 +247,22 @@ func grantKeypathMatches(grant, requested string) bool {
 
 type Evidence map[string]any
 
-// Condition is Swift's TypedCondition. Only "lookup" is evaluated here; any
-// other type fails to decode, so a template or request carrying it is refused.
+// Condition is Swift's TypedCondition. Exactly one variant must be present.
 type Condition struct {
 	Lookup *LookupCondition
+	Login  *LoginCondition
+}
+
+// LoginCondition requires a live local signing identity.
+type LoginCondition struct {
+	UUID          string `json:"uuid"`
+	Name          string `json:"name"`
+	LoginEndpoint string `json:"loginEndpoint"`
+	Type          int    `json:"type"`
+}
+
+func NewLoginCondition() Condition {
+	return Condition{Login: &LoginCondition{UUID: strings.ToUpper(NewUUID()), Name: "Signed-in identity"}}
 }
 
 // LookupCondition is Swift's LookupCondition: the value at Keypath, read as
@@ -268,8 +280,11 @@ func NewLookupCondition(keypath string, expected any) Condition {
 }
 
 func (c Condition) MarshalJSON() ([]byte, error) {
-	if c.Lookup == nil {
-		return nil, fmt.Errorf("condition has no supported type")
+	if c.Login != nil && c.Lookup == nil {
+		return json.Marshal(map[string]any{"type": "login", "condition": c.Login})
+	}
+	if c.Lookup == nil || c.Login != nil {
+		return nil, fmt.Errorf("condition needs exactly one supported type")
 	}
 	return json.Marshal(map[string]any{"type": "lookup", "condition": c.Lookup})
 }
@@ -281,6 +296,23 @@ func (c *Condition) UnmarshalJSON(data []byte) error {
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
+	}
+	if raw.Type == "login" {
+		// Missing or null fields must never default to local login.
+		var login struct {
+			UUID          *string `json:"uuid"`
+			Name          *string `json:"name"`
+			LoginEndpoint *string `json:"loginEndpoint"`
+			Type          *int    `json:"type"`
+		}
+		if err := json.Unmarshal(raw.Condition, &login); err != nil {
+			return err
+		}
+		if login.UUID == nil || login.Name == nil || login.LoginEndpoint == nil || login.Type == nil {
+			return fmt.Errorf("login condition needs uuid, name, loginEndpoint and type")
+		}
+		*c = Condition{Login: &LoginCondition{UUID: *login.UUID, Name: *login.Name, LoginEndpoint: *login.LoginEndpoint, Type: *login.Type}}
+		return nil
 	}
 	if raw.Type != "lookup" {
 		return fmt.Errorf("unsupported condition type %q", raw.Type)
@@ -304,12 +336,21 @@ func (c *Condition) UnmarshalJSON(data []byte) error {
 	if lookup.Name == "" {
 		lookup.Name = "Lookup condition"
 	}
-	c.Lookup = &LookupCondition{UUID: lookup.UUID, Name: lookup.Name, Keypath: *lookup.Keypath, ExpectedValue: expected}
+	*c = Condition{Lookup: &LookupCondition{UUID: lookup.UUID, Name: lookup.Name, Keypath: *lookup.Keypath, ExpectedValue: expected}}
 	return nil
 }
 
 // policy is what two conditions share to be the same condition (Swift drops only uuid).
 func (c Condition) policy() string {
+	if c.Login != nil {
+		if c.Lookup != nil {
+			return ""
+		}
+		login := *c.Login
+		login.UUID = ""
+		data, _ := json.Marshal(Condition{Login: &login})
+		return string(data)
+	}
 	if c.Lookup == nil {
 		return ""
 	}
@@ -319,15 +360,24 @@ func (c Condition) policy() string {
 
 // Enforcing is Swift's isAuthorizationEnforcingCondition: only lookups on the target or a resolved cell.
 func (c Condition) Enforcing() bool {
-	if c.Lookup == nil {
+	if c.Lookup == nil || c.Login != nil {
 		return false
 	}
 	keypath := strings.TrimSpace(c.Lookup.Keypath)
 	return strings.HasPrefix(keypath, "target.") || strings.HasPrefix(keypath, "resolve.")
 }
 
-// Met reads the keypath as the requester and compares it with ExpectedValue.
+// Met evaluates the selected variant against the current requester.
 func (c Condition) Met(ctx context.Context, target Meddle, requester *Identity) bool {
+	if c.Login != nil {
+		if c.Lookup != nil || c.Login.LoginEndpoint != "" || c.Login.Type != 0 || requester == nil || requester.UUID == "" {
+			return false
+		}
+		cell, ok := target.(interface {
+			verifyRequesterIdentityControl(context.Context, *Identity) bool
+		})
+		return ok && cell.verifyRequesterIdentityControl(ctx, requester)
+	}
 	if c.Lookup == nil || requester == nil {
 		return false
 	}
